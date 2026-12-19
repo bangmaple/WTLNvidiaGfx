@@ -1,3 +1,5 @@
+> **Fork note (branch `hp-probook-4-g1i`):** HP ProBook 4 G1i (Arc 140T) builds of XeGfx 0.0.51, XeGfxAccel 0.1.26, XeGfxDisplay 0.7.5 and XeGfxAGDC 0.1.1. See [HP-PROBOOK.md](HP-PROBOOK.md) and <https://github.com/bangmaple/HP-PROBOOK-4-G1i-HACKINTOSH>. Upstream: [watchthelight-labs/WTLNvidiaGfx](https://github.com/watchthelight-labs/WTLNvidiaGfx).
+
 # NvGfx
 <!-- <wtl> fork: nvgfx | author: watchthelight </wtl> -->
 

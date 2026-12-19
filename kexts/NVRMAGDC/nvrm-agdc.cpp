@@ -74,9 +74,18 @@ extern "C" { KMOD_EXPLICIT_DECL(com.nullmoth.NVRMAGDC, "0.1", _start, _stop) }
 #ifdef NMX_XEGFX
 static const char *const gAgdcFBClass[] = { AGDC_FB_CLASS, AGDC_FB_CLASS_ALT };
 #define AGDC_FB_CLASS_COUNT (sizeof gAgdcFBClass / sizeof gAgdcFBClass[0])
+// X3e (extdisp-extend-20261215): the slot table (0x980 reply, one CoreDisplay display pipe per entry) also lists
+// XeGfxDisplay's external-display framebuffer, slotted by its IOFBDependentIndex (1).  Without it the reply had one
+// framebuffer (debug.xegfx_agdc_fbmap "n=1") and CoreDisplay logged "Unable to find display pipe for IOFB service" for
+// the external display, which was listed but never composited (12-15 20:22 boot).  Only the scan uses this list; the
+// AGDC target selection (nvdaAgdcTargets) keeps the two classes above, so the external display never becomes the head.
+static const char *const gAgdcScanClass[] = { AGDC_FB_CLASS, AGDC_FB_CLASS_ALT, "XeGfxExtFramebuffer" };
+#define AGDC_SCAN_CLASS_COUNT (sizeof gAgdcScanClass / sizeof gAgdcScanClass[0])
 #else
 static const char *const gAgdcFBClass[] = { AGDC_FB_CLASS };
 #define AGDC_FB_CLASS_COUNT (sizeof gAgdcFBClass / sizeof gAgdcFBClass[0])
+#define gAgdcScanClass gAgdcFBClass
+#define AGDC_SCAN_CLASS_COUNT AGDC_FB_CLASS_COUNT
 #endif
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
@@ -611,10 +620,10 @@ static void nvdaAgdcScan(IOService *pci)
     bool any = false;
     // Both framebuffer classes are enumerated into one slot table; the IOFBDependentIndex rules below are unchanged.
     // The id list only keeps a node from being counted twice if a later class ever becomes a subclass of an earlier one.
-    for (unsigned ci = 0; ci < AGDC_FB_CLASS_COUNT; ci++) {
-        OSDictionary *m = IOService::serviceMatching(gAgdcFBClass[ci]);
+    for (unsigned ci = 0; ci < AGDC_SCAN_CLASS_COUNT; ci++) {
+        OSDictionary *m = IOService::serviceMatching(gAgdcScanClass[ci]);
         OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr; OSSafeReleaseNULL(m);
-        if (!it) { SCANLOG("class %s: no iterator", gAgdcFBClass[ci]); continue; }
+        if (!it) { SCANLOG("class %s: no iterator", gAgdcScanClass[ci]); continue; }
         any = true;
         unsigned classSeen = 0;
         OSObject *o;
@@ -631,14 +640,14 @@ static void nvdaAgdcScan(IOService *pci)
                 // never report the inert second framebuffer as a head: the legacy class keeps the table exactly as before
                 const char *why = nullptr;
                 if (!nvdaAgdcAltEligible(f, &why)) {
-                    alt++; SCANLOG("class %s framebuffer id %#llx is not a live head (%s): left out", gAgdcFBClass[ci], rid, why);
+                    alt++; SCANLOG("class %s framebuffer id %#llx is not a live head (%s): left out", gAgdcScanClass[ci], rid, why);
                     continue;
                 }
             }
 #endif
             IOService *p = f->getProvider(); int hops = 0;
             while (p && !p->metaCast("IOPCIDevice") && hops++ < 8) p = p->getProvider();
-            if (p != pci) { other++; SCANLOG("framebuffer id %#llx (class %s) is under another PCI device: not ours to report", rid, gAgdcFBClass[ci]); continue; }
+            if (p != pci) { other++; SCANLOG("framebuffer id %#llx (class %s) is under another PCI device: not ours to report", rid, gAgdcScanClass[ci]); continue; }
             OSObject *io = f->copyProperty("IOFBDependentIndex"); OSNumber *num = OSDynamicCast(OSNumber, io);
             long long ix = num ? (long long)num->unsigned32BitValue() : -1; OSSafeReleaseNULL(io);
             if (ix < 0) { noidx++; SCANLOG("framebuffer id %#llx has no IOFBDependentIndex number: left out", rid); continue; }
@@ -647,7 +656,7 @@ static void nvdaAgdcScan(IOService *pci)
             f->retain(); tab[ix] = f;
         }
         it->release();
-        SCANLOG("class %s: %u node(s) in this enumeration", gAgdcFBClass[ci], classSeen);
+        SCANLOG("class %s: %u node(s) in this enumeration", gAgdcScanClass[ci], classSeen);
     }
     if (!any) { snprintf(gAgdcFBMap, sizeof gAgdcFBMap, "n=0 (no iterator: the earlier one-head reply)"); FBLOG("AGDC: slot table %s", gAgdcFBMap); return; }
     unsigned n = 0; while (n < kAgdcMaxFB && tab[n]) n++;

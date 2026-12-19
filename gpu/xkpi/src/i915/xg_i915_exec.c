@@ -343,6 +343,17 @@ xg_i915_flip_snapshot(void)
 
 	if (!i915)
 		return (NULL);
+	/*
+	 * X6b (panic 12-16 02:51, "thread_invoke: preemption_level 1 ... blocking while holding a spinlock"):
+	 * i915_active_fence_get() below takes rcu_read_lock(), and LinuxKPI's RCU reads `current`, which allocates the
+	 * thread's task_struct (malloc, may block) the first time a thread uses it.  The accelerator also calls this from
+	 * the IOAccel family's workloop thread (IOAccelDisplayPipe::event_interrupt_gated -> performTransaction, woken by
+	 * the external heads' signalTransactionInterrupt), which had never entered LinuxKPI, so that allocation ran under
+	 * timelines->lock.  Make it here, before the spinlock, where this thread may block; no task, no snapshot (the
+	 * accelerator then waits for idle instead).
+	 */
+	if (current == NULL)
+		return (NULL);
 	snap = kzalloc(sizeof(*snap), GFP_NOWAIT);
 	if (snap == NULL)
 		return (NULL);

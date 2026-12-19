@@ -18,7 +18,8 @@ MALLOC_DEFINE(M_DEVBUF, "devbuf", "device driver memory");
 
 #define XG_HDR		16
 #define XG_MAGIC	0x5867414cu	/* "XgAL" */
-/* pool: 0 for an IOMalloc block, else 1 + the reserve class it came from */
+/* pool: 0 for an IOMalloc block, XG_POOL_NOBLOCK for an OSMalloc_noblock block, else 1 + the reserve class it came from */
+#define XG_POOL_NOBLOCK	0xffffu
 struct xg_hdr { size_t size; uint32_t magic; uint32_t pool; };
 size_t malloc_usable_size(const void *addr);
 
@@ -40,6 +41,23 @@ static struct xg_nw_class xg_nw[XG_NW_CLASSES];
 static xg_call_t xg_nw_call;
 static volatile u_int xg_nw_state;	/* 0 cold, 1 starting, 2 up */
 static volatile u_int xg_nw_pending, xg_nw_misses;
+/*
+ * patch 59 (replaces core10's patch 57): an M_NOWAIT reserve miss went to IOMalloc, which may sleep. That is right for the
+ * many M_NOWAIT callers that run where sleeping is allowed (the shim VM layer under its sleepable mtx/rw locks: core10's
+ * "never sleep" broke them, NULL -> GEM -ENOMEM -> WindowServer aborts), and wrong under a spinlock (12-17 20:54 panic
+ * "thread_invoke: preemption_level 1", i915_active_add_request; that caller itself is fixed by patch 58). So the miss
+ * path now asks the thread: preemption on and not in an interrupt -> IOMalloc; otherwise OSMalloc_noblock (kalloc that
+ * never sleeps), and NULL only if that is empty too (Linux GFP_ATOMIC semantics).
+ */
+extern boolean_t preemption_enabled(void);
+/* libkern/OSMalloc.h is not on the shim's include path: the three KPI exports (com.apple.kpi.libkern) */
+typedef struct __OSMallocTag__ *OSMallocTag;
+extern OSMallocTag OSMalloc_Tagalloc(const char *name, uint32_t flags);
+extern void *OSMalloc_noblock(uint32_t size, OSMallocTag tag);
+extern void OSFree(void *addr, uint32_t size, OSMallocTag tag);
+#define OSMT_DEFAULT	0x00
+static OSMallocTag xg_noblock_tag;
+static volatile u_int xg_noblock_allocs, xg_noblock_fails;
 static volatile u_int xg_contig_fails;	/* contigmalloc (so kmalloc above a page) found no contiguous block */
 static volatile u_long xg_contig_fail_max;
 
@@ -119,6 +137,7 @@ xg_nw_start(void)
 	if (!atomic_cmpset_int(&xg_nw_state, 0, 1))
 		return;
 	xg_nw_call = thread_call_allocate_with_options(xg_nw_refill, NULL, XG_TC_PRIORITY_KERNEL, 0);
+	xg_noblock_tag = OSMalloc_Tagalloc("org.watchthelight.XeGfx.nowait", OSMT_DEFAULT);
 	xg_nw_refill(NULL, NULL);
 	atomic_store_rel_int(&xg_nw_state, 2);
 }
@@ -165,6 +184,14 @@ xg_nw_give(struct xg_hdr *h)
 	return (kept);
 }
 
+/* patch 57: shim stage 1 (sleepable, before any driver code): the reserve and the noblock tag exist before the
+ * first M_NOWAIT request, so M_NOWAIT never needs IOMalloc */
+void
+xg_mem_init(void)
+{
+	xg_nw_start();
+}
+
 void
 malloc_init(void *data)
 {
@@ -175,6 +202,18 @@ malloc_uninit(void *data)
 {
 }
 
+static int xg_mem_refused_logged;
+
+static void
+xg_mem_refused(size_t size, struct malloc_type *type)
+{
+	if (xg_mem_refused_logged < 8) {
+		xg_mem_refused_logged++;
+		printf("xegfx: malloc(%zu, %s) refused/failed - returning NULL (caller sees -ENOMEM), as Linux does\n",
+		    size, type ? type->ks_shortdesc : "?");
+	}
+}
+
 void *
 (malloc)(size_t size, struct malloc_type *type, int flags)
 {
@@ -182,6 +221,17 @@ void *
 
 	if (size > SIZE_MAX - XG_HDR)
 		return (NULL);
+	/*
+	 * XeGfx (core-idrfix): sizes come from userland too (kmalloc_array(args->count_handles, ...) in the syncobj
+	 * ioctls, execbuf/query arrays). Linux fails such requests (kvmalloc refuses > INT_MAX, kmalloc returns NULL);
+	 * FreeBSD's M_WAITOK "cannot fail", so a huge count panicked below. Refuse > INT_MAX outright, and let a failed
+	 * large (> 1 MiB) M_WAITOK request return NULL: every Linux caller checks it. Small M_WAITOK failures still panic
+	 * (true exhaustion, where FreeBSD would sleep forever).
+	 */
+	if (size > INT_MAX) {
+		xg_mem_refused(size, type);
+		return (NULL);
+	}
 	if ((flags & M_NOWAIT) && atomic_load_acq_int(&xg_nw_state) == 2 &&
 	    (h = xg_nw_take(size + XG_HDR)) != NULL) {
 		if (flags & M_ZERO)
@@ -190,11 +240,28 @@ void *
 	} else {
 		if ((flags & M_NOWAIT) == 0 && xg_nw_state == 0)
 			xg_nw_start();
-		/* still IOMalloc for M_NOWAIT before the reserve exists and above 4 KiB */
+		if ((flags & M_NOWAIT) && (!preemption_enabled() || ml_at_interrupt_context())) {
+			/* this thread may not sleep (spinlock, critical section, interrupt): never IOMalloc (patch 59) */
+			h = (xg_noblock_tag != NULL && size + XG_HDR <= UINT32_MAX) ?
+			    OSMalloc_noblock((uint32_t)(size + XG_HDR), xg_noblock_tag) : NULL;
+			if (h == NULL) {
+				atomic_add_int(&xg_noblock_fails, 1);
+				return (NULL);
+			}
+			atomic_add_int(&xg_noblock_allocs, 1);
+			if (flags & M_ZERO)
+				memset(h, 0, size + XG_HDR);
+			h->size = size;
+			h->magic = XG_MAGIC;
+			h->pool = XG_POOL_NOBLOCK;
+			return ((char *)h + XG_HDR);
+		}
 		h = (flags & M_ZERO) ? IOMallocZero(size + XG_HDR) : IOMalloc(size + XG_HDR);
 		if (h == NULL) {
-			if (flags & M_WAITOK)
+			if ((flags & M_WAITOK) && size <= 1024 * 1024)
 				panic("xegfx: malloc(%zu, %s) failed with M_WAITOK", size, type ? type->ks_shortdesc : "?");
+			if (flags & M_WAITOK)
+				xg_mem_refused(size, type);
 			return (NULL);
 		}
 		h->pool = 0;
@@ -286,6 +353,10 @@ free(void *addr, struct malloc_type *type)
 	}
 	h = xg_hdr_of(addr);
 	h->magic = 0;
+	if (h->pool == XG_POOL_NOBLOCK) {
+		OSFree(h, (uint32_t)(h->size + XG_HDR), xg_noblock_tag);
+		return;
+	}
 	if (h->pool != 0) {
 		if (!xg_nw_give(h))
 			IOFree(h, xg_nw_size((int)h->pool - 1));
@@ -303,8 +374,8 @@ xg_mem_diag(char *buf, unsigned long len)
 	for (int c = 0; c < XG_NW_CLASSES && n > 0 && (unsigned long)n < len; c++)
 		n += snprintf(buf + n, len - n, " %zu:%d", xg_nw_size(c), xg_nw[c].count);
 	if (n > 0 && (unsigned long)n < len)
-		snprintf(buf + n, len - n, ", misses %u; contig fails %u (largest %lu)", xg_nw_misses, xg_contig_fails,
-		    xg_contig_fail_max);
+		snprintf(buf + n, len - n, ", misses %u (noblock %u, failed %u); contig fails %u (largest %lu)", xg_nw_misses,
+		    xg_noblock_allocs, xg_noblock_fails, xg_contig_fails, xg_contig_fail_max);
 }
 
 void
@@ -350,8 +421,10 @@ realloc(void *addr, size_t size, struct malloc_type *type, int flags)
 void *
 mallocarray(size_t nmemb, size_t size, struct malloc_type *type, int flags)
 {
-	if (WOULD_OVERFLOW(nmemb, size))
-		panic("xegfx: mallocarray(%zu, %zu) overflows", nmemb, size);
+	if (WOULD_OVERFLOW(nmemb, size)) {	/* XeGfx (core-idrfix): NULL, as Linux's kmalloc_array */
+		printf("xegfx: mallocarray(%zu, %zu) overflows - NULL\n", nmemb, size);
+		return (NULL);
+	}
 	return (malloc(nmemb * size, type, flags));
 }
 
@@ -380,6 +453,10 @@ contigmalloc(unsigned long size, struct malloc_type *type, int flags, vm_paddr_t
 	unsigned long long pa = 0;
 	void *p;
 
+	if (size > INT_MAX) {	/* XeGfx (core-idrfix): user-sized kmalloc (> PAGE_SIZE lands here); Linux fails it */
+		xg_mem_refused(size, type);
+		return (NULL);
+	}
 	size = round_page(size);
 	p = IOMallocContiguous(size, MAX(alignment, PAGE_SIZE), &pa);
 	if (p == NULL) {

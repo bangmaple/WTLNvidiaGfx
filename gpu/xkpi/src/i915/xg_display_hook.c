@@ -264,6 +264,7 @@ static unsigned int xg_kms_wait_vblank(void *ctx, unsigned long long last, unsig
     unsigned long long *count_out, unsigned long long *age_ns_out);
 struct intel_panel;
 static unsigned int xg_kms_backlight_pct(const struct intel_panel *panel);
+static int gXgBlDark;	/* 55: PWM forced to 0 by XG_KMS_BACKLIGHT_OFF; cleared by the next set and at resume */
 
 #define XG_KMS_TIMING_TAG		0x4b350001U
 #define XG_KMS_TIMING_WORDS		13
@@ -1344,6 +1345,8 @@ xg_display_kms_dump(struct intel_display *display)
 #include "intel_panel.h"
 #include "intel_backlight.h"
 #include "intel_display_driver.h"
+#include "intel_display_irq.h"	/* 50: gen8_irq_power_well_post_enable */
+#include "intel_crtc.h"		/* X1: intel_crtc_for_pipe() was implicitly declared (int return, pointer truncated by cltq) */
 #include "gem/i915_gem_object.h"
 #include <drm/drm_fourcc.h>
 #include <drm/drm_vblank.h>
@@ -1393,10 +1396,169 @@ static int			 gXgBootSaved;	/* the boot commit ran the saved mode */
  * plane-only commit (A1 desktop size, Tile4/CCS layout) carries pipe B along.  macOS still sees one display.
  */
 static int			 gXgExtOn;
-static struct intel_crtc	*gXgExtCrtc;
-static struct intel_connector	*gXgExtConn;
 static unsigned int		 gXgExtDelta;
 static int			 gXgExtLevel = -1;
+/*
+ * X3 (extdisp-extend-20261215): an EXTENDED desktop instead of the X1 mirror, NVRAM xegfx-disp-extend=1 on top of
+ * xegfx-disp-ext=1 (-> compat.linuxkpi.i915_xegfx_extend).  Pipe B gets the external display's own EDID mode and its own
+ * placeholder framebuffer (gXgX3Obj, unscaled, pitch 256-aligned like the KAPI scanouts), so it is never part of pipe
+ * A's commits and the accel's J1/X1 PLANE_SURF_B mirror stays off (gXgExtOn = 0).  The second IOFramebuffer
+ * (XeGfxDisplay's XeGfxExtFramebuffer on the XeGfxExtDisplayNub published below) allocates a KAPI scanout and asks
+ * x3_present to point PLANE_SURF_1_B at it.  i915 rewrites PLANE_SURF_1_B with the placeholder whenever a commit
+ * touches pipe B's plane (its own modeset, a DDB change from a pipe A commit, resume), so every commit path
+ * (xg_kms_update_joiner) puts the presented surface back, and the adapter re-presents periodically.
+ */
+#define XG_X3_MAX_MODES		32U
+#define XG_X3_MAX_W		3840U
+#define XG_X3_MAX_H		2400U
+#define XG_X3_EDID_MAX		512U
+static int			 gXgExtendLevel = -1;
+static int			 gXgX3On;
+static unsigned int		 gXgSurfARestored;	/* X3p: PLANE_SURF_1_A frames put back after a pipe B commit */
+/*
+ * X3k (extdisp-extend step 2): runtime unplug/replug of the extended display, NVRAM xegfx-disp-hotplug=1
+ * (-> compat.linuxkpi.i915_xegfx_hotplug).  K1 never enabled HPD interrupts, so a 1 s poll reads the connector's live
+ * state (intel_digital_port_connected: the PCH/PICA live-status bits, no DDC).  Two equal samples in a row flip it.
+ * Unplug: pipe B off (X2 off path), gXgX3Link 0.  Replug: EDID and modes re-read, pipe B committed again (X2 prepare +
+ * health), gXgX3Link 1.  gXgX3Gen counts the flips; the adapter reads both through getInfo and tells IOFramebuffer.
+ */
+static int			 gXgHotplugLevel = -1;
+static unsigned int		 gXgX3HpTicks;
+/*
+ * X4 (extdisp-extend step 4, NVRAM xegfx-disp-ext=3 + xegfx-disp-extend=1): two extended displays, instance 0 on pipe B
+ * and instance 1 on pipe C, each with its own connector, placeholder, mode list, EDID, presented surface, hotplug state
+ * and ELD, its own XeGfxExtDisplayNub (fb-index 1 / 2) and its own KAPI table (ctx = the instance).  Every X3 name
+ * below is a field of the CURRENT instance gXgX3C.  gXgX3C is only moved off instance 0 with gXgKmsModeLock held
+ * (xg_x3_lock, the hotplug loop, the boot setup on the probe thread) and is instance 0 again before the lock is
+ * dropped, so every path that does not select an instance (ext=1/2, X1, pipe A commits) works on instance 0 as before.
+ */
+#define XG_X3_MAX_INST		2U
+#define XG_X3_MAX_CAND		8U
+struct xg_x3_inst {
+	struct intel_crtc		*crtc;
+	struct intel_connector		*conn;
+	struct drm_i915_gem_object	*obj;	/* our reference; committed fbs hold their own */
+	unsigned long long		 objbytes;
+	struct drm_framebuffer		*fb;	/* the fb on this pipe's plane now (our reference) */
+	struct drm_display_mode		*modes[XG_X3_MAX_MODES];
+	unsigned int			 modecount;
+	int				 modecur, modepref;
+	unsigned char			 edid[XG_X3_EDID_MAX];
+	unsigned int			 edidlen;
+	unsigned int			 surf;	/* GGTT offset presented on PLANE_SURF_1 of this pipe, 0 = placeholder */
+	unsigned int			 presents, reapplied;
+	int				 link;	/* this pipe drives a connected external display */
+	unsigned int			 gen;
+	int				 hpmiss, hpretryat, hpslept;
+	struct intel_connector		*hpcand;	/* X4: the connector the last live sample saw */
+	int				 eldbytes;	/* bytes in this transcoder's hardware ELD, 0 = none */
+	unsigned int			 flipsurf;	/* X5: GGTT of the accel's zero-copy frame on this plane, 0 = none */
+	unsigned int			 flips;
+};
+static struct xg_x3_inst	 gXgX3Inst[XG_X3_MAX_INST] = {
+	{ .modecur = -1, .modepref = -1, .link = 1 },
+	{ .modecur = -1, .modepref = -1, .link = 0 },
+};
+static struct xg_x3_inst	*gXgX3C = &gXgX3Inst[0];
+static unsigned int		 gXgX3NInst = 1;	/* X4: 2 at ext=3 with pipe C free */
+static int			 gXgX3Multi;
+static int			 gXgX3Cold;	/* X6: X3 came up with no external display at boot */
+static struct intel_connector	*gXgX3Cand[XG_X3_MAX_CAND];	/* X4: every external connector the setup kept */
+static unsigned int		 gXgX3NCand;
+#define gXgExtCrtc		(gXgX3C->crtc)
+#define gXgExtConn		(gXgX3C->conn)
+#define gXgX3Obj		(gXgX3C->obj)
+#define gXgX3ObjBytes		(gXgX3C->objbytes)
+#define gXgX3Fb			(gXgX3C->fb)
+#define gXgX3Modes		(gXgX3C->modes)
+#define gXgX3ModeCount		(gXgX3C->modecount)
+#define gXgX3ModeCur		(gXgX3C->modecur)
+#define gXgX3ModePref		(gXgX3C->modepref)
+#define gXgX3Edid		(gXgX3C->edid)
+#define gXgX3EdidLen		(gXgX3C->edidlen)
+#define gXgX3Surf		(gXgX3C->surf)
+#define gXgX3Presents		(gXgX3C->presents)
+#define gXgX3Reapplied		(gXgX3C->reapplied)
+#define gXgX3Link		(gXgX3C->link)
+#define gXgX3Gen		(gXgX3C->gen)
+#define gXgX3HpMiss		(gXgX3C->hpmiss)
+#define gXgX3HpRetryAt		(gXgX3C->hpretryat)
+#define gXgX3HpSlept		(gXgX3C->hpslept)
+#define gXgX3HpCand		(gXgX3C->hpcand)
+#define gXgAudioEldBytes	(gXgX3C->eldbytes)
+#define XG_PLANE_SURF_1(pipe)	(0x7019cU + 0x1000U * (unsigned int)(pipe))
+
+static void
+xg_x3_lock(struct xg_x3_inst *x)
+{
+	mutex_lock(&gXgKmsModeLock);
+	gXgX3C = x;
+}
+
+static int
+xg_x3_trylock(struct xg_x3_inst *x)
+{
+	if (!mutex_trylock(&gXgKmsModeLock))
+		return (0);
+	gXgX3C = x;
+	return (1);
+}
+
+static void
+xg_x3_unlock(void)
+{
+	gXgX3C = &gXgX3Inst[0];
+	mutex_unlock(&gXgKmsModeLock);
+}
+
+static struct xg_x3_inst *
+xg_x3_ctx(void *ctx)
+{
+	struct xg_x3_inst *x = ctx;
+
+	return (x >= &gXgX3Inst[0] && x < &gXgX3Inst[XG_X3_MAX_INST] ? x : &gXgX3Inst[0]);
+}
+
+static struct xg_x3_inst *
+xg_x3_by_crtc(const struct intel_crtc *crtc)
+{
+	unsigned int i;
+
+	for (i = 0; i < XG_X3_MAX_INST; i++)
+		if (gXgX3Inst[i].crtc == crtc)
+			return (&gXgX3Inst[i]);
+	return (&gXgX3Inst[0]);
+}
+
+int xg_display_hotplug_level(void);
+int
+xg_display_hotplug_level(void)
+{
+	int level = 0;
+
+	if (gXgHotplugLevel >= 0)
+		return (gXgHotplugLevel);
+	getenv_int("compat.linuxkpi.i915_xegfx_hotplug", &level);
+	if (level < 0 || level > 1)
+		level = 0;
+	gXgHotplugLevel = level;
+	return (level);
+}
+
+int xg_display_extend_level(void);
+int
+xg_display_extend_level(void)
+{
+	int level = 0;
+
+	if (gXgExtendLevel >= 0)
+		return (gXgExtendLevel);
+	getenv_int("compat.linuxkpi.i915_xegfx_extend", &level);
+	if (level < 0 || level > 1)
+		level = 0;
+	gXgExtendLevel = level;
+	return (level);
+}
 
 int
 xg_display_ext_level(void)
@@ -1406,7 +1568,7 @@ xg_display_ext_level(void)
 	if (gXgExtLevel >= 0)
 		return (gXgExtLevel);
 	getenv_int("compat.linuxkpi.i915_xegfx_ext", &level);
-	if (level < 0 || level > 2)
+	if (level < 0 || level > 3)	/* X4: 3 = two extended displays (HDMI + Type-C DP) */
 		level = 0;
 	gXgExtLevel = level;
 	return (level);
@@ -1617,6 +1779,25 @@ xg_kms_update_joiner(void)
 			    "kms: X1 mirror off: pipe B plane not pinned/visible");
 		} else
 			gXgExtDelta = intel_plane_ggtt_offset(pb) - intel_plane_ggtt_offset(pa);
+	}
+	/* X3: a commit that touched pipe B's plane put the placeholder back on PLANE_SURF_1_B: present the adapter's again */
+	{
+		unsigned int i;
+
+		for (i = 0; gXgX3On && i < gXgX3NInst; i++) {	/* X4: every extended pipe */
+			struct xg_x3_inst *x = &gXgX3Inst[i];
+			unsigned int cur;
+
+			const unsigned int want = READ_ONCE(x->flipsurf) ? READ_ONCE(x->flipsurf) : x->surf;	/* X5 */
+
+			if (want == 0 || x->crtc == NULL || !to_intel_crtc_state(x->crtc->base.state)->hw.active)
+				continue;
+			cur = intel_de_read(gXgKmsDisplay, _MMIO(XG_PLANE_SURF_1(x->crtc->pipe))) & ~0xfffU;
+			if (cur != want) {
+				intel_de_write(gXgKmsDisplay, _MMIO(XG_PLANE_SURF_1(x->crtc->pipe)), want);
+				x->reapplied++;
+			}
+		}
 	}
 	gXgKmsJoinerGen++;
 	snprintf(line, sizeof(line), "kms: J1 joiner %s (pipes 0x%x) PLANE_SURF A 0x%x B 0x%x delta 0x%x gen %u",
@@ -1923,14 +2104,34 @@ xg_kms_backlight(void *ctx, int set_percent, unsigned int *percent_out)
 		return (XG_KMS_ERR_UNSUPPORTED);
 	dev = conn->base.dev;
 	drm_modeset_lock(&dev->mode_config.connection_mutex, NULL);
+	/*
+	 * 55 (sleep-blank): XG_KMS_BACKLIGHT_OFF (-3) turns the backlight dark now -- PWM duty 0, level and the enable bit
+	 * kept, so the next brightness (or i915's own enable at resume) lights it again at the saved level.  Used by
+	 * XeGfxDisplay at display-off / sleep entry; intel_backlight_set_acpi() never goes below the panel minimum.
+	 */
+	if (set_percent == -3) {
+		if (panel->backlight.enabled && conn->base.state != NULL && conn->base.state->crtc != NULL) {
+			mutex_lock(&to_i915(dev)->display.backlight.lock);
+			intel_backlight_set_pwm_level(conn->base.state, intel_backlight_invert_pwm_level(conn, 0));
+			mutex_unlock(&to_i915(dev)->display.backlight.lock);
+			gXgBlDark = 1;
+			pr_info("XEGFX_DISP: kms: B3 backlight dark (PWM 0, level %u kept)\n", panel->backlight.level);
+		}
+		if (percent_out != NULL)
+			*percent_out = gXgBlDark ? 0 : xg_kms_backlight_pct(panel);
+		drm_modeset_unlock(&dev->mode_config.connection_mutex);
+		return (XG_KMS_OK);
+	}
 	if (set_percent >= 0) {
 		if (set_percent > 100)
 			set_percent = 100;
 		/* HP: macOS re-sends the same brightness at every AC/battery switch; skip the PWM rewrite when unchanged */
-		if (panel->backlight.enabled && (unsigned int)set_percent == xg_kms_backlight_pct(panel))
+		if (panel->backlight.enabled && !gXgBlDark && (unsigned int)set_percent == xg_kms_backlight_pct(panel))
 			set_percent = -2;
-		else
+		else {
 			intel_backlight_set_acpi(conn->base.state, (u32)set_percent, 100);
+			gXgBlDark = 0;
+		}
 	}
 	if (percent_out != NULL)
 		*percent_out = xg_kms_backlight_pct(panel);
@@ -2704,12 +2905,378 @@ xg_kms_diag(struct intel_display *display, struct intel_connector *conn)
 }
 
 /*
+ * A1/A2 (HP): HDMI/DP audio groundwork, NVRAM xegfx-disp-audio -> compat.linuxkpi.i915_xegfx_audio.
+ *
+ * The display audio codec (iDisp, HDA codec address 2, 8086:281D on this machine per the Windows device log) sits on
+ * the PCH HDA link but is powered and fed by the display engine.  On Linux the HDA driver binds to i915's audio
+ * component and calls get_power (POWER_DOMAIN_AUDIO_PLAYBACK; AUD_FREQ_CNTRL restored; AUD_PIN_BUF_ENABLE on
+ * display 10+) and codec_wake_override around its controller reset, so the codec answers on the link; i915 6.2+
+ * then hands the ELD over the component only (it no longer writes the hardware ELD buffer).  macOS has no component:
+ * K1 skips intel_audio_init/register, and VoodooHDA reads the ELD with HDA verbs (GET_HDMI_ELDD), which only sees
+ * the hardware ELD buffer.  So:
+ *   level 1 (A1): hold an AUDIO_PLAYBACK wakeref for the boot, AUD_FREQ_CNTRL = the gen12 value i915 uses, set
+ *                 AUD_PIN_BUF_ENABLE, pulse the codec wake signal (i915_audio_component_get_power + codec_wake_override).
+ *   level 2 (A2): level 1, plus the X1 commit asks for audio from the EDID (force_audio AUTO instead of OFF; i915's
+ *                 own intel_audio_codec_enable then sets AUDIO_OUTPUT_ENABLE and AUD_CONFIG), and the ELD i915
+ *                 computed is written to the hardware ELD buffer with ELD valid set (the i915 <= 6.1 hsw sequence).
+ *                 A commit refused with audio is retried without (the 743c6aac behaviour).
+ *   level 3 (A3, hdmi-audio x3): level 2, plus CDCLK held at >= 2 x BCLK (192 MHz) for the boot, the
+ *                 glk_force_audio_cdclk() commit (force_min_cdclk).  BSpec: "The CD clock frequency must be at least
+ *                 twice the frequency of the Azalia BCLK" (intel_audio_min_cdclk applies it only to a crtc with audio,
+ *                 so with the eDP alone this machine runs CDCLK 172.8 MHz, below the iDisp link's requirement).
+ * x3 also: the codec-wake pulse is repeated after each hardware ELD write (the audio commit may have raised CDCLK
+ * after the A1 pulse), and an X3 set_mode with audio rewrites the ELD (intel_audio_codec_enable invalidates it).
+ * Level 0 (NVRAM absent) runs none of this.  The HDA side is not here: an HDA driver must probe codec 2 after this.
+ */
+#include <drm/drm_eld.h>
+#include <drm/drm_edid.h>	/* X3: struct edid (extensions) */
+#include "intel_audio_regs.h"
+#include "intel_display_power.h"
+
+#define XG_AUD_FREQ_GEN12	((2U << 14) | (1U << 4))	/* AUD_FREQ_8T | PULLCLKS(0) | BCLK_96M, intel_audio.c */
+
+static int		gXgAudioLevel = -1;
+static int		gXgAudioPowered;
+static intel_wakeref_t	gXgAudioWakeref;
+static int		gXgAudioReleased;	/* patch 45: wakeref dropped for system sleep */
+
+int
+xg_display_audio_level(void)
+{
+	int level = 0;
+
+	if (gXgAudioLevel >= 0)
+		return (gXgAudioLevel);
+	getenv_int("compat.linuxkpi.i915_xegfx_audio", &level);
+	if (level < 0 || level > 3)
+		level = 0;
+	gXgAudioLevel = level;
+	return (level);
+}
+
+static void
+xg_audio_regs_line(struct intel_display *display, const char *what)
+{
+	char line[256];
+
+	snprintf(line, sizeof(line), "audio: %s: PWR_WELL_CTL2 0x%08x AUD_FREQ_CNTRL 0x%08x AUD_PIN_BUF_CTL 0x%08x "
+	    "AUD_CHICKENBIT 0x%08x AUD_PIN_ELD_CP_VLD 0x%08x AUD_TS_CDCLK M 0x%08x N 0x%08x", what,
+	    intel_de_read(display, _MMIO(0x45404))	/* HSW_PWR_WELL_CTL2 */, intel_de_read(display, AUD_FREQ_CNTRL),
+	    intel_de_read(display, AUD_PIN_BUF_CTL), intel_de_read(display, HSW_AUD_CHICKENBIT),
+	    intel_de_read(display, HSW_AUD_PIN_ELD_CP_VLD), intel_de_read(display, AUD_TS_CDCLK_M),
+	    intel_de_read(display, AUD_TS_CDCLK_N));
+	xg_disp_line(display, line);
+}
+
+/* A1: the register half of i915_audio_component_get_power + codec_wake_override(true then false); audio mutex held */
+static void
+xg_audio_codec_regs(struct intel_display *display)
+{
+	if (intel_de_read(display, AUD_FREQ_CNTRL) != XG_AUD_FREQ_GEN12)
+		intel_de_write(display, AUD_FREQ_CNTRL, XG_AUD_FREQ_GEN12);
+	intel_de_rmw(display, AUD_PIN_BUF_CTL, 0, AUD_PIN_BUF_ENABLE);
+	intel_de_rmw(display, HSW_AUD_CHICKENBIT, SKL_AUD_CODEC_WAKE_SIGNAL, 0);
+	usleep_range(1000, 1500);
+	intel_de_rmw(display, HSW_AUD_CHICKENBIT, 0, SKL_AUD_CODEC_WAKE_SIGNAL);
+	usleep_range(1000, 1500);
+	intel_de_rmw(display, HSW_AUD_CHICKENBIT, SKL_AUD_CODEC_WAKE_SIGNAL, 0);
+	usleep_range(1000, 1500);
+}
+
+/*
+ * A3 (hdmi-audio x3): glk_force_audio_cdclk(i915, true) without the GLK check: one internal atomic commit that sets
+ * the global cdclk state's force_min_cdclk to 2 x 96 MHz.  i915 then picks the next CDCLK step (MTL table: 192 MHz)
+ * and keeps it for later commits and across S0ix (global state).  Probe thread, no modeset locks held.
+ */
+static void
+xg_audio_force_cdclk(struct intel_display *display)
+{
+	struct drm_i915_private *i915 = to_i915(display->drm);
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_atomic_state *state;
+	struct intel_cdclk_state *cdclk_state;
+	struct intel_crtc *crtc;
+	unsigned int before = display->cdclk.hw.cdclk;
+	char line[160];
+	int ret;
+
+	crtc = intel_first_crtc(i915);
+	if (crtc == NULL)
+		return;
+	state = drm_atomic_state_alloc(display->drm);
+	if (state == NULL)
+		return;
+	drm_modeset_acquire_init(&ctx, 0);
+	state->acquire_ctx = &ctx;
+	to_intel_atomic_state(state)->internal = true;
+retry:
+	ret = drm_modeset_lock(&crtc->base.mutex, &ctx);
+	if (ret == 0) {
+		cdclk_state = intel_atomic_get_cdclk_state(to_intel_atomic_state(state));
+		if (IS_ERR(cdclk_state))
+			ret = PTR_ERR(cdclk_state);
+		else {
+			cdclk_state->force_min_cdclk = 2 * 96000;
+			ret = drm_atomic_commit(state);
+		}
+	}
+	if (ret == -EDEADLK) {
+		drm_atomic_state_clear(state);
+		drm_modeset_backoff(&ctx);
+		goto retry;
+	}
+	drm_atomic_state_put(state);
+	drm_modeset_drop_locks(&ctx);
+	drm_modeset_acquire_fini(&ctx);
+	snprintf(line, sizeof(line), "audio: A3 cdclk >= 192 MHz (2 x BCLK): %u -> %u kHz, commit %d", before,
+	    display->cdclk.hw.cdclk, ret);
+	xg_disp_line(display, line);
+}
+
+/* A1: once, on the probe thread after the K2 commit (thread context, sleeping allowed) */
+static void
+xg_audio_power_up(struct intel_display *display)
+{
+	struct drm_i915_private *i915 = to_i915(display->drm);
+
+	if (xg_display_audio_level() < 1 || gXgAudioPowered)
+		return;
+	if (xg_display_audio_level() >= 3)
+		xg_audio_force_cdclk(display);
+	xg_audio_regs_line(display, "A1 before");
+	gXgAudioWakeref = intel_display_power_get(i915, POWER_DOMAIN_AUDIO_PLAYBACK);
+	gXgAudioPowered = 1;
+	mutex_lock(&display->audio.mutex);
+	xg_audio_codec_regs(display);
+	mutex_unlock(&display->audio.mutex);
+	xg_audio_regs_line(display, "A1 after (AUDIO_PLAYBACK held for the boot)");
+}
+
+/*
+ * A2: the hardware ELD buffer of the transcoder, as hsw_audio_codec_enable() did up to Linux 6.1: ELD invalid, write
+ * address 0, the ELD dwords (zero padded to the buffer size), then ELD valid + output enable.  Returns bytes written.
+ */
+static int
+xg_audio_write_hw_eld(struct intel_display *display, const struct intel_crtc_state *cs)
+{
+	const enum transcoder t = cs->cpu_transcoder;
+	const u32 *eld = (const u32 *)cs->eld;
+	int size, len, i;
+
+	if (!cs->has_audio || t < TRANSCODER_A || t > TRANSCODER_D)
+		return (0);
+	mutex_lock(&display->audio.mutex);
+	size = REG_FIELD_GET(IBX_ELD_BUFFER_SIZE_MASK, intel_de_read(display, HSW_AUD_DIP_ELD_CTRL(t)));	/* dwords */
+	if (size <= 0 || size > 32) {
+		mutex_unlock(&display->audio.mutex);
+		return (-EINVAL);
+	}
+	len = min(drm_eld_size(cs->eld), size * 4) / 4;
+	intel_de_rmw(display, HSW_AUD_PIN_ELD_CP_VLD, AUDIO_ELD_VALID(t), 0);
+	intel_de_rmw(display, HSW_AUD_DIP_ELD_CTRL(t), IBX_ELD_ADDRESS_MASK, 0);
+	for (i = 0; i < len; i++)
+		intel_de_write(display, HSW_AUD_EDID_DATA(t), eld[i]);
+	for (; i < size; i++)
+		intel_de_write(display, HSW_AUD_EDID_DATA(t), 0);
+	intel_de_rmw(display, HSW_AUD_PIN_ELD_CP_VLD, 0, AUDIO_ELD_VALID(t) | AUDIO_OUTPUT_ENABLE(t));
+	mutex_unlock(&display->audio.mutex);
+	return (len * 4);
+}
+
+static void
+xg_audio_ext_eld(struct intel_display *display, struct intel_crtc *crtc)
+{
+	const struct intel_crtc_state *cs = to_intel_crtc_state(crtc->base.state);
+	const enum transcoder t = cs->cpu_transcoder;
+	char line[256];
+	int n;
+
+	if (!cs->has_audio) {
+		xg_disp_line(display, "audio: A2 X1 output has no audio (DVI sink, no audio in the EDID, or no ELD)");
+		return;
+	}
+	n = xg_audio_write_hw_eld(display, cs);
+	if (n > 0)
+		xg_x3_by_crtc(crtc)->eldbytes = n;	/* X4: per transcoder */
+	if (n > 0 && gXgAudioPowered) {
+		/* x3: wake the codec again now that its pin has presence + ELD (and CDCLK is >= 192 MHz with audio) */
+		mutex_lock(&display->audio.mutex);
+		xg_audio_codec_regs(display);
+		mutex_unlock(&display->audio.mutex);
+	}
+	snprintf(line, sizeof(line), "audio: A2 X1 transcoder %d hw ELD %d bytes (ELD size %d, ver %u, mnl %u, sads %u, "
+	    "spk 0x%02x, conn %s) AUD_PIN_ELD_CP_VLD 0x%08x AUD_CFG 0x%08x AUD_DIP_ELD_CTRL 0x%08x", (int)t, n,
+	    drm_eld_size(cs->eld), (unsigned)(cs->eld[DRM_ELD_VER] >> 3), (unsigned)drm_eld_mnl(cs->eld),
+	    (unsigned)drm_eld_sad_count(cs->eld), (unsigned)cs->eld[DRM_ELD_SPEAKER],
+	    drm_eld_get_conn_type(cs->eld) == DRM_ELD_CONN_TYPE_DP ? "DP" : "HDMI",
+	    intel_de_read(display, HSW_AUD_PIN_ELD_CP_VLD), intel_de_read(display, HSW_AUD_CFG(t)),
+	    intel_de_read(display, HSW_AUD_DIP_ELD_CTRL(t)));
+	xg_disp_line(display, line);
+}
+
+/*
+ * hdmi-audio x3: i915_audio_component_codec_wake_override(enable) for the HDA driver, through XeGfxResident's
+ * callPlatformFunction("xgAudioCodecWake").  Linux holds the override on around the HDA controller reset so the display
+ * codec announces itself in STATESTS.  Only once A1 holds the audio power; -ENODEV otherwise.  Thread context.
+ */
+int
+xg_display_audio_codec_wake(int enable)
+{
+	struct intel_display *display = gXgKmsDisplay;
+	static int logged;
+	char line[96];
+
+	if (display == NULL || !gXgAudioPowered)
+		return (-ENODEV);
+	mutex_lock(&display->audio.mutex);
+	intel_de_rmw(display, HSW_AUD_CHICKENBIT, SKL_AUD_CODEC_WAKE_SIGNAL, 0);
+	usleep_range(1000, 1500);
+	if (enable) {
+		intel_de_rmw(display, HSW_AUD_CHICKENBIT, 0, SKL_AUD_CODEC_WAKE_SIGNAL);
+		usleep_range(1000, 1500);
+	}
+	mutex_unlock(&display->audio.mutex);
+	if (logged < 16) {
+		logged++;
+		snprintf(line, sizeof(line), "audio: codec wake override %s (HDA driver request)", enable ? "on" : "off");
+		xg_disp_line(display, line);
+	}
+	return (0);
+}
+
+void
+xg_display_audio_resume(void)
+{
+	struct intel_display *display = gXgKmsDisplay;
+
+	gXgBlDark = 0;	/* 55: i915's resume enabled the backlight at its saved level (called at every resume) */
+	if (display == NULL || !gXgAudioPowered)
+		return;
+	if (gXgAudioReleased) {
+		gXgAudioWakeref = intel_display_power_get(to_i915(display->drm), POWER_DOMAIN_AUDIO_PLAYBACK);
+		gXgAudioReleased = 0;
+	}
+	mutex_lock(&display->audio.mutex);
+	xg_audio_codec_regs(display);
+	mutex_unlock(&display->audio.mutex);
+	{
+		unsigned int i;
+
+		for (i = 0; (gXgExtOn || gXgX3On) && i < gXgX3NInst; i++)	/* X4: every external transcoder */
+			if (gXgX3Inst[i].crtc != NULL && gXgX3Inst[i].eldbytes > 0 &&
+			    to_intel_crtc_state(gXgX3Inst[i].crtc->base.state)->hw.active)
+				xg_audio_ext_eld(display, gXgX3Inst[i].crtc);
+	}
+	xg_audio_regs_line(display, "A1 resume");
+}
+
+/*
+ * HP S0ix (patch 45): on MTL/ARL POWER_DOMAIN_AUDIO_PLAYBACK lives in PW_2 (xelpdp_pwdoms_pw_2), so the A1 wakeref
+ * held for the boot left PW_2 requested through suspend_late (PWR_WELL_CTL2 0x0d, "raw-wakerefs=1 on cleanup"), and the
+ * display could not reach DC9 with every well off.  Linux drops the same reference through the audio component's
+ * put_power when HDA suspends.  Called before i915's prepare; xg_display_audio_resume takes it again.
+ */
+void
+xg_display_audio_suspend(void)
+{
+	struct intel_display *display = gXgKmsDisplay;
+
+	if (display == NULL || !gXgAudioPowered || gXgAudioReleased)
+		return;
+	intel_display_power_put(to_i915(display->drm), POWER_DOMAIN_AUDIO_PLAYBACK, gXgAudioWakeref);
+	gXgAudioReleased = 1;
+}
+
+/*
+ * X5 (extdisp-extend): the accelerator scans WindowServer's frame on an extended pipe directly (zero-copy, a GGTT flip
+ * slot) instead of copying it into the adapter's scanout.  It names that GGTT here first ("xgX3Flip", pipe, ggtt), so
+ * the adapter's keepalive and the post-commit reapply keep the flipped frame instead of putting the stale scanout back.
+ * ggtt 0 ends it (the accel copies again): the scanout goes back on the plane at once.  Any commit of that pipe ends
+ * it too (new size or stride); the accel flips again with its next frame if the geometry still fits.
+ */
+int xg_display_x3_flip(unsigned int pipe, unsigned int ggtt);
+int
+xg_display_x3_flip(unsigned int pipe, unsigned int ggtt)
+{
+	unsigned int i;
+
+	for (i = 0; i < gXgX3NInst; i++) {
+		struct xg_x3_inst *x = &gXgX3Inst[i];
+
+		if (x->crtc == NULL || (unsigned int)x->crtc->pipe != pipe || !READ_ONCE(gXgX3On))
+			continue;
+		if (!x->link)
+			return (-ENODEV);
+		WRITE_ONCE(x->flipsurf, ggtt & ~0xfffU);
+		if (ggtt == 0 && x->surf != 0 && gXgKmsDisplay != NULL &&
+		    to_intel_crtc_state(x->crtc->base.state)->hw.active)
+			intel_de_write(gXgKmsDisplay, _MMIO(XG_PLANE_SURF_1(pipe)), x->surf);
+		else if (ggtt != 0)
+			x->flips++;
+		return (0);
+	}
+	return (-ENOENT);
+}
+
+static void
+xg_x3_flip_end(struct intel_crtc *crtc)
+{
+	unsigned int i;
+
+	for (i = 0; i < XG_X3_MAX_INST; i++)
+		if (gXgX3Inst[i].crtc == crtc)
+			WRITE_ONCE(gXgX3Inst[i].flipsurf, 0);
+}
+
+/*
+ * X3p (extdisp-extend 2026-12-16): a pipe B commit re-commits pipe A's primary plane whenever it moves the DBUF/DDB or
+ * CDCLK (4K60 on pipe B: cdclk 172800 -> 307200 and back), and i915 then points PLANE_SURF_1_A at the placeholder fb
+ * it has in its plane state.  The accel writes PLANE_SURF_1_A only when its frame changes, so after a runtime
+ * (re)plug the eDP showed the black placeholder until something redrew (00:55:54: A 0x86a04000 -> 0x17cb000).  At
+ * boot A already holds the placeholder, so the same commit is harmless there.  Save A's register before the commit and,
+ * if the commit replaced an accel frame with the placeholder, put the frame back (latched at the next vblank).
+ */
+static u32
+xg_kms_surf_a_save(void)
+{
+	if (gXgKmsDisplay == NULL || gXgKmsCrtc == NULL)
+		return (0);
+	return (intel_de_read(gXgKmsDisplay, _MMIO(0x7019c)));
+}
+
+static void
+xg_kms_surf_a_restore(u32 saved, const char *why)
+{
+	const struct intel_plane_state *pa;
+	u32 ph, now;
+	char line[160];
+
+	if (saved == 0 || gXgKmsDisplay == NULL || gXgKmsCrtc == NULL ||
+	    !to_intel_crtc_state(gXgKmsCrtc->base.state)->hw.active)
+		return;
+	pa = to_intel_plane_state(gXgKmsCrtc->base.primary->state);
+	if (pa->ggtt_vma == NULL || !pa->uapi.visible)
+		return;
+	ph = intel_plane_ggtt_offset(pa) & ~0xfffU;
+	now = intel_de_read(gXgKmsDisplay, _MMIO(0x7019c));
+	if ((saved & ~0xfffU) == ph || (now & ~0xfffU) != ph)
+		return;		/* A held the placeholder already, or the accel has flipped since */
+	intel_de_write(gXgKmsDisplay, _MMIO(0x7019c), saved);
+	gXgSurfARestored++;
+	snprintf(line, sizeof(line), "kms: X3p %s: PLANE_SURF A placeholder 0x%x -> accel frame 0x%x restored (%u), cdclk %u",
+	    why, now, saved, gXgSurfARestored, gXgKmsDisplay->cdclk.hw.cdclk);
+	xg_disp_line(gXgKmsDisplay, line);
+}
+
+/*
  * X1: pipe B onto one external connector with its own EDID mode, the placeholder on its plane (letterboxed).  HDMI audio
- * is forced off: K1 skips intel_audio_init, so the audio mutex and component are not set up.  8 bpc, no deep colour.
+ * is off (force_audio OFF) unless A2 asks for it (audio = 1: force_audio AUTO, i915 decides from the EDID/ELD).
+ * The audio mutex is initialised in intel_display_driver_early_probe; there is no audio component (K1 skips
+ * intel_audio_init/register), so intel_audio_codec_enable only programs the registers.  8 bpc, no deep colour.
  */
 static int
 xg_kms_ext_commit(struct intel_display *display, struct intel_crtc *crtc, struct intel_connector *conn,
-    const struct drm_display_mode *m)
+    const struct drm_display_mode *m, int audio, struct drm_framebuffer *pfb)
 {
 	struct drm_modeset_acquire_ctx ctx;
 	struct drm_atomic_state *state;
@@ -2717,8 +3284,10 @@ xg_kms_ext_commit(struct intel_display *display, struct intel_crtc *crtc, struct
 	struct drm_connector_state *cn;
 	char line[256];
 	u64 t0 = ktime_get_ns();
+	const u32 surfa = xg_kms_surf_a_save();	/* X3p */
 	int ret;
 
+	xg_x3_flip_end(crtc);	/* X5: this pipe's new plane state replaces any zero-copy frame */
 	state = drm_atomic_state_alloc(display->drm);
 	if (state == NULL)
 		return (-ENOMEM);
@@ -2742,10 +3311,10 @@ retry:
 	if (ret)
 		goto out;
 	cn->max_requested_bpc = 8;
-	to_intel_digital_connector_state(cn)->force_audio = HDMI_AUDIO_OFF;
+	to_intel_digital_connector_state(cn)->force_audio = audio ? HDMI_AUDIO_AUTO : HDMI_AUDIO_OFF;
 	cs->uapi.active = true;
 	cs->uapi.mode_changed = true;
-	ret = xg_kms_ext_add_plane(state, crtc, gXgKmsFb, m);
+	ret = xg_kms_ext_add_plane(state, crtc, pfb != NULL ? pfb : gXgKmsFb, m);	/* X3: pipe B's own fb */
 	if (ret)
 		goto out;
 	ret = drm_atomic_commit(state);
@@ -2755,22 +3324,151 @@ out:
 		drm_modeset_backoff(&ctx);
 		goto retry;
 	}
+	if (ret == 0)
+		xg_kms_surf_a_restore(surfa, "pipe B commit");
 	if (ret == 0) {
 		const struct intel_crtc_state *ncs = to_intel_crtc_state(crtc->base.state);
 
 		snprintf(line, sizeof(line), "kms: X1 commit %s pipe %c %dx%d@%d clock %d kHz -> 0 in %llu us: port_clock %d "
-		    "bpp %d lanes %d output_types 0x%x cdclk %u desktop %ux%u",
+		    "bpp %d lanes %d output_types 0x%x cdclk %u desktop %ux%u%s",
 		    conn->base.name, pipe_name(crtc->pipe), m->hdisplay, m->vdisplay, drm_mode_vrefresh(m), m->clock,
 		    (unsigned long long)((ktime_get_ns() - t0) / 1000), ncs->port_clock, ncs->pipe_bpp, ncs->lane_count,
-		    ncs->output_types, display->cdclk.hw.cdclk, gXgKmsFb->width, gXgKmsFb->height);
+		    ncs->output_types, display->cdclk.hw.cdclk, pfb != NULL ? pfb->width : gXgKmsFb->width,
+		    pfb != NULL ? pfb->height : gXgKmsFb->height,
+		    !audio ? "" : ncs->has_audio ? " audio on (A2)" : " audio asked, i915 said no (A2)");
 	} else
-		snprintf(line, sizeof(line), "kms: X1 commit %s pipe %c %dx%d@%d clock %d kHz failed: %d", conn->base.name,
-		    pipe_name(crtc->pipe), m->hdisplay, m->vdisplay, drm_mode_vrefresh(m), m->clock, ret);
+		snprintf(line, sizeof(line), "kms: X1 commit %s pipe %c %dx%d@%d clock %d kHz%s failed: %d", conn->base.name,
+		    pipe_name(crtc->pipe), m->hdisplay, m->vdisplay, drm_mode_vrefresh(m), m->clock,
+		    audio ? " with audio (A2)" : "", ret);
 	xg_disp_line(display, line);
 	drm_atomic_state_put(state);
 	drm_modeset_drop_locks(&ctx);
 	drm_modeset_acquire_fini(&ctx);
 	return (ret);
+}
+
+#include "intel_fifo_underrun.h"	/* X2: pipe A underrun check after the X1 commit */
+#include "skl_universal_plane_regs.h"	/* X2: PLANE_BUF_CFG */
+
+/*
+ * X2 (extdisp-fix-20261215): the X1 commit is the first non-modeset plane update pipe A gets in a boot (adding pipe B
+ * shrinks pipe A's DDB, so i915 re-commits A's planes; A1/colour commits come later and are scaled or colour-only).
+ * With display.params.enable_dsb at its default i915 writes that update through the DSB and completes A's flip_done
+ * from the DSB interrupt.  On this machine that never came: "[CRTC:82:pipe A] flip_done timed out" after 10 s, A's
+ * new DDB/watermarks not on the registers, "CPU pipe A FIFO underrun", eDP dark (16:40 boot, 2026-12-15).  The colour
+ * path already turns the DSB off before its commits; X2 does the same before the X1 commit, so A is updated by MMIO
+ * under vblank evasion and its flip_done comes from the vblank interrupt.  X2 also resets pipe B's vblank state (K1
+ * skips intel_modeset_setup_hw_state's drm_crtc_vblank_reset for the idle pipes: "vblank assertion failure").
+ * Only reached with NVRAM xegfx-disp-ext set: with the gate off none of this runs.
+ */
+static void
+xg_kms_ext_prepare(struct intel_display *display, struct intel_crtc *crtc)
+{
+	char line[160];
+	const int dsb = display->params.enable_dsb ? 1 : 0;
+
+	display->params.enable_dsb = false;
+	drm_crtc_vblank_reset(&crtc->base);	/* pipe B is off; drm_crtc_vblank_on() at its enable undoes this */
+	snprintf(line, sizeof(line), "kms: X2 prepare: DSB %d -> 0 (MMIO plane updates), pipe %c vblank reset, pipe %c underrun "
+	    "reporting %s", dsb, pipe_name(crtc->pipe), pipe_name(gXgKmsCrtc->pipe),
+	    READ_ONCE(gXgKmsCrtc->cpu_fifo_underrun_disabled) ? "off" : "on");
+	xg_disp_line(display, line);
+}
+
+/* X2: pipe B off again (connector unbound, plane off); i915 gives pipe A its whole DDB back */
+static int
+xg_kms_ext_off(struct intel_display *display, struct intel_crtc *crtc, struct intel_connector *conn)
+{
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_atomic_state *state;
+	struct intel_crtc_state *cs;
+	struct drm_connector_state *cn;
+	char line[160];
+	u64 t0 = ktime_get_ns();
+	const u32 surfa = xg_kms_surf_a_save();	/* X3p */
+	int ret;
+
+	xg_x3_flip_end(crtc);	/* X5: this pipe's new plane state replaces any zero-copy frame */
+	state = drm_atomic_state_alloc(display->drm);
+	if (state == NULL)
+		return (-ENOMEM);
+	drm_modeset_acquire_init(&ctx, 0);
+	state->acquire_ctx = &ctx;
+	to_intel_atomic_state(state)->internal = true;
+retry:
+	cs = intel_atomic_get_crtc_state(state, crtc);
+	if (IS_ERR(cs)) {
+		ret = PTR_ERR(cs);
+		goto out;
+	}
+	cn = drm_atomic_get_connector_state(state, &conn->base);
+	if (IS_ERR(cn)) {
+		ret = PTR_ERR(cn);
+		goto out;
+	}
+	ret = drm_atomic_set_crtc_for_connector(cn, NULL);
+	if (ret == 0)
+		ret = drm_atomic_set_mode_for_crtc(&cs->uapi, NULL);
+	if (ret == 0)
+		ret = xg_kms_ext_add_plane(state, crtc, NULL, NULL);
+	if (ret)
+		goto out;
+	cs->uapi.active = false;
+	ret = drm_atomic_commit(state);
+out:
+	if (ret == -EDEADLK) {
+		drm_atomic_state_clear(state);
+		drm_modeset_backoff(&ctx);
+		goto retry;
+	}
+	if (ret == 0)
+		xg_kms_surf_a_restore(surfa, "pipe B off");
+	snprintf(line, sizeof(line), "kms: X2 pipe %c off (%s): %d in %llu us", pipe_name(crtc->pipe), conn->base.name, ret,
+	    (unsigned long long)((ktime_get_ns() - t0) / 1000));
+	xg_disp_line(display, line);
+	drm_atomic_state_put(state);
+	drm_modeset_drop_locks(&ctx);
+	drm_modeset_acquire_fini(&ctx);
+	return (ret);
+}
+
+/*
+ * X2: after the X1 commit, is pipe A (the eDP) still good?  Bad = the commit took over 1 s (a flip_done or commit
+ * wait timed out) or pipe A keeps underrunning (reported, re-armed once, reported again within 100 ms).  Logs both
+ * pipes' primary-plane DDB, committed state vs PLANE_BUF_CFG, so a boot log shows whether the DDB reached the hardware.
+ * Returns 0 when pipe A is fine.
+ */
+static int
+xg_kms_ext_health(struct intel_display *display, struct intel_crtc *crtc, u64 commit_us, int urep_before)
+{
+	struct intel_crtc *a = gXgKmsCrtc;
+	const struct intel_crtc_state *sa = to_intel_crtc_state(a->base.state);
+	const struct intel_crtc_state *sb = to_intel_crtc_state(crtc->base.state);
+	const enum plane_id pa = to_intel_plane(a->base.primary)->id, pb = to_intel_plane(crtc->base.primary)->id;
+	char line[256];
+	int bad = 0, under = 0;
+
+	if (commit_us > 1000000ULL)
+		bad |= 1;
+	msleep(100);
+	if (urep_before && READ_ONCE(a->cpu_fifo_underrun_disabled)) {
+		under = 1;
+		intel_set_cpu_fifo_underrun_reporting(to_i915(display->drm), a->pipe, true);
+		msleep(100);
+		if (READ_ONCE(a->cpu_fifo_underrun_disabled)) {
+			under = 2;
+			bad |= 2;
+		}
+	}
+	snprintf(line, sizeof(line), "kms: X2 health pipe %c: commit %llu us, underrun %s; ddb A %u..%u hw 0x%08x, B %u..%u "
+	    "hw 0x%08x -> %s", pipe_name(a->pipe), (unsigned long long)commit_us,
+	    !urep_before ? "not armed" : under == 0 ? "none" : under == 1 ? "once (re-armed, none since)" : "persistent",
+	    sa->wm.skl.plane_ddb[pa].start, sa->wm.skl.plane_ddb[pa].end,
+	    intel_de_read(display, PLANE_BUF_CFG(a->pipe, pa)), sb->wm.skl.plane_ddb[pb].start,
+	    sb->wm.skl.plane_ddb[pb].end, intel_de_read(display, PLANE_BUF_CFG(crtc->pipe, pb)),
+	    bad ? "BAD, rolling back" : "ok");
+	xg_disp_line(display, line);
+	return (bad);
 }
 
 /* X1: the EDID's preferred mode if pipe A's 60 Hz can be mirrored onto it, else the largest mode at <= 60 Hz */
@@ -2795,6 +3493,805 @@ xg_kms_ext_pick(struct drm_connector *dc)
 }
 
 /*
+ * X3: the external display's modes, from the connector's probed list (dev->mode_config.mutex held): 23..61 Hz,
+ * progressive, at most 3840x2400 and the dot clock limit, deduplicated, the EDID's preferred mode first choice.
+ * Returns the index of the mode to boot into, -1 for none.
+ */
+static int
+xg_kms_x3_capture(struct intel_display *display, struct drm_connector *dc, struct intel_connector *conn)
+{
+	const struct drm_display_mode *m;
+	unsigned int i, n = 0;
+	int pref = -1, best = -1;
+
+	for (i = 0; i < gXgX3ModeCount; i++)
+		if (gXgX3Modes[i] != NULL)
+			drm_mode_destroy(display->drm, gXgX3Modes[i]);
+	gXgX3ModeCount = 0;
+	list_for_each_entry(m, &dc->modes, head) {
+		const int hz = drm_mode_vrefresh(m);
+		int dup = 0;
+
+		if (n >= XG_X3_MAX_MODES)
+			break;
+		if (m->status != MODE_OK || (m->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN)) ||
+		    hz > 61 || hz < 23 || m->hdisplay < 640 || m->vdisplay < 480 || m->hdisplay > (int)XG_X3_MAX_W ||
+		    m->vdisplay > (int)XG_X3_MAX_H || m->clock > (int)display->cdclk.max_dotclk_freq)
+			continue;
+		for (i = 0; i < n; i++)
+			if (drm_mode_equal(gXgX3Modes[i], m))
+				dup = 1;
+		if (dup)
+			continue;
+		gXgX3Modes[n] = drm_mode_duplicate(display->drm, m);
+		if (gXgX3Modes[n] == NULL)
+			break;
+		if (pref < 0 && (m->type & DRM_MODE_TYPE_PREFERRED) != 0)
+			pref = (int)n;
+		if (best < 0 || m->hdisplay * m->vdisplay > gXgX3Modes[best]->hdisplay * gXgX3Modes[best]->vdisplay ||
+		    (m->hdisplay * m->vdisplay == gXgX3Modes[best]->hdisplay * gXgX3Modes[best]->vdisplay &&
+		    hz > drm_mode_vrefresh(gXgX3Modes[best])))
+			best = (int)n;
+		n++;
+	}
+	gXgX3ModeCount = n;
+	gXgX3EdidLen = 0;
+	if (conn->detect_edid != NULL) {
+		const struct edid *e = drm_edid_raw(conn->detect_edid);
+
+		if (e != NULL) {
+			unsigned int len = 128U * (1U + e->extensions);
+
+			if (len > XG_X3_EDID_MAX)
+				len = XG_X3_EDID_MAX;
+			memcpy(gXgX3Edid, e, len);
+			gXgX3EdidLen = len;
+		}
+	}
+	return (pref >= 0 ? pref : best);
+}
+
+static unsigned int
+xg_kms_x3_pitch(unsigned int w)
+{
+	return ((w * 4U + 255U) & ~255U);	/* the KAPI scanout pitch (xg_kms_alloc_scanout) */
+}
+
+/* X3: a placeholder fb for mode n over gXgX3Obj (made on first use, grown when a larger mode needs it) */
+static struct drm_framebuffer *
+xg_kms_x3_fb(struct intel_display *display, unsigned int w, unsigned int h)
+{
+	struct drm_mode_fb_cmd2 cmd = {};
+	struct drm_framebuffer *fb;
+	unsigned long long need = PAGE_ALIGN((unsigned long long)xg_kms_x3_pitch(w) * h);
+
+	if (gXgX3Obj == NULL || gXgX3ObjBytes < need) {
+		struct drm_i915_gem_object *obj = i915_gem_object_create_shmem(to_i915(display->drm), need);
+
+		if (IS_ERR(obj))
+			return (ERR_PTR(PTR_ERR(obj)));
+		if (gXgX3Obj != NULL)
+			i915_gem_object_put(gXgX3Obj);	/* a committed fb keeps the old one alive */
+		gXgX3Obj = obj;
+		gXgX3ObjBytes = need;
+	}
+	cmd.width = w;
+	cmd.height = h;
+	cmd.pixel_format = DRM_FORMAT_XRGB8888;
+	cmd.pitches[0] = xg_kms_x3_pitch(w);
+	fb = intel_framebuffer_create(intel_bo_to_drm_bo(gXgX3Obj), &cmd);
+	return (fb);
+}
+
+void xg_display_ext_nub_publish(void);	/* xg_kext.cpp: the XeGfxExtDisplayNub with the X3 KAPI */
+
+/* ---- X3 KAPI ("xegfx-kms-ext-kapi" on XeGfxExtDisplayNub), thread context only ------------------------------- */
+#define XG_X3_KAPI_MAGIC	0x58474b58U	/* 'XGKX' */
+#define XG_X3_KAPI_VERSION	1U
+
+struct xg_x3_info {			/* 32 u32 */
+	unsigned int	size;		/* caller: 128 */
+	unsigned int	connected;	/* 1: pipe B runs an extended display */
+	unsigned int	conn_type;	/* XG_KMS_CONN_HDMI / _DP */
+	unsigned int	pipe;		/* 1 = B */
+	unsigned int	mode_count;
+	int		mode_cur;
+	int		mode_pref;
+	unsigned int	width, height, refresh_mhz, pitch;	/* the plane now */
+	unsigned int	edid_len;
+	unsigned int	surf_ggtt;	/* presented GGTT offset, 0 = placeholder */
+	unsigned int	width_mm, height_mm;
+	unsigned int	presents, reapplied;
+	unsigned int	reserved[15];
+};
+
+struct xg_x3_mode {			/* 16 u32 */
+	unsigned int	clock_khz;
+	unsigned int	hdisplay, hsync_start, hsync_end, htotal;
+	unsigned int	vdisplay, vsync_start, vsync_end, vtotal;
+	unsigned int	refresh_mhz;
+	unsigned int	flags;		/* 1 hsync+, 2 vsync+, 4 preferred, 8 current */
+	unsigned int	reserved[5];
+};
+
+_Static_assert(sizeof(struct xg_x3_info) == 128, "xg_x3_info must stay 32 words");
+_Static_assert(sizeof(struct xg_x3_mode) == 64, "xg_x3_mode must stay 16 words");
+
+static unsigned int
+xg_x3_get_info(void *ctx, struct xg_x3_info *out)
+{
+	const struct drm_framebuffer *fb;
+	const struct drm_display_mode *m;
+
+	struct xg_x3_inst *x = xg_x3_ctx(ctx);
+
+	(void)x;
+	if (out == NULL || out->size != sizeof(*out))
+		return (XG_KMS_ERR_BAD_ARGUMENT);
+	memset(out, 0, sizeof(*out));
+	out->size = sizeof(*out);
+	xg_x3_lock(x);	/* X3k: the hotplug worker replaces the mode list under this lock */
+	fb = gXgX3Fb;
+	if (!gXgX3On || (gXgExtConn == NULL && gXgX3Link) || fb == NULL || gXgX3ModeCur < 0) {	/* X4: idle pipe C */
+		xg_x3_unlock();
+		return (XG_KMS_ERR_NOT_READY);
+	}
+	m = gXgX3Modes[gXgX3ModeCur];
+	out->connected = gXgX3Link ? 1 : 0;	/* X3k: 0 while unplugged (the framebuffer stays) */
+	out->reserved[0] = gXgX3Gen;		/* X3k: bumps at every unplug / replug */
+	out->conn_type = gXgExtConn != NULL && gXgExtConn->base.connector_type == DRM_MODE_CONNECTOR_HDMIA ?
+	    XG_KMS_CONN_HDMI : XG_KMS_CONN_DP;
+	out->pipe = (unsigned int)gXgExtCrtc->pipe;
+	out->mode_count = gXgX3ModeCount;
+	out->mode_cur = gXgX3ModeCur;
+	out->mode_pref = gXgX3ModePref;
+	out->width = fb->width;
+	out->height = fb->height;
+	out->refresh_mhz = (unsigned int)((unsigned long long)m->clock * 1000000ULL /
+	    ((unsigned long long)m->htotal * m->vtotal));
+	out->pitch = fb->pitches[0];
+	out->edid_len = gXgX3EdidLen;
+	out->surf_ggtt = gXgX3Surf;
+	out->width_mm = gXgExtConn != NULL ? gXgExtConn->base.display_info.width_mm : 0;
+	out->height_mm = gXgExtConn != NULL ? gXgExtConn->base.display_info.height_mm : 0;
+	out->presents = gXgX3Presents;
+	out->reapplied = gXgX3Reapplied;
+	xg_x3_unlock();
+	return (XG_KMS_OK);
+}
+
+static unsigned int
+xg_x3_get_edid(void *ctx, void *buf, unsigned int buf_size, unsigned int *out_size)
+{
+	struct xg_x3_inst *x = xg_x3_ctx(ctx);
+
+	(void)x;
+	if (buf == NULL || out_size == NULL)
+		return (XG_KMS_ERR_BAD_ARGUMENT);
+	xg_x3_lock(x);	/* X3k */
+	if (!gXgX3On || gXgX3EdidLen < 128) {
+		xg_x3_unlock();
+		return (XG_KMS_ERR_NOT_FOUND);
+	}
+	*out_size = gXgX3EdidLen < buf_size ? gXgX3EdidLen : (buf_size & ~127U);
+	memcpy(buf, gXgX3Edid, *out_size);
+	xg_x3_unlock();
+	return (XG_KMS_OK);
+}
+
+static unsigned int
+xg_x3_get_mode(void *ctx, unsigned int n, struct xg_x3_mode *out)
+{
+	const struct drm_display_mode *m;
+
+	struct xg_x3_inst *x = xg_x3_ctx(ctx);
+
+	(void)x;
+	if (out == NULL)
+		return (XG_KMS_ERR_BAD_ARGUMENT);
+	if (!gXgX3On)
+		return (XG_KMS_ERR_NOT_READY);
+	xg_x3_lock(x);	/* X3k */
+	if (n >= gXgX3ModeCount) {
+		xg_x3_unlock();
+		return (XG_KMS_ERR_NOT_FOUND);
+	}
+	m = gXgX3Modes[n];
+	memset(out, 0, sizeof(*out));
+	out->clock_khz = (unsigned int)m->clock;
+	out->hdisplay = m->hdisplay;
+	out->hsync_start = m->hsync_start;
+	out->hsync_end = m->hsync_end;
+	out->htotal = m->htotal;
+	out->vdisplay = m->vdisplay;
+	out->vsync_start = m->vsync_start;
+	out->vsync_end = m->vsync_end;
+	out->vtotal = m->vtotal;
+	out->refresh_mhz = (unsigned int)((unsigned long long)m->clock * 1000000ULL /
+	    ((unsigned long long)m->htotal * m->vtotal));
+	out->flags = ((m->flags & DRM_MODE_FLAG_PHSYNC) ? 1U : 0U) | ((m->flags & DRM_MODE_FLAG_PVSYNC) ? 2U : 0U) |
+	    ((int)n == gXgX3ModePref ? 4U : 0U) | ((int)n == gXgX3ModeCur ? 8U : 0U);
+	xg_x3_unlock();
+	return (XG_KMS_OK);
+}
+
+/* X3: the surface on PLANE_SURF_1_B; caller holds gXgKmsModeLock */
+static unsigned int
+xg_x3_write_surf_locked(unsigned int ggtt)
+{
+	if (!gXgX3On || gXgExtCrtc == NULL || !to_intel_crtc_state(gXgExtCrtc->base.state)->hw.active)
+		return (XG_KMS_ERR_NOT_READY);
+	gXgX3Surf = ggtt;
+	if (READ_ONCE(gXgX3C->flipsurf) != 0)	/* X5: the accel scans WindowServer's frame directly: keep it */
+		ggtt = READ_ONCE(gXgX3C->flipsurf);
+	if ((intel_de_read(gXgKmsDisplay, _MMIO(XG_PLANE_SURF_1(gXgExtCrtc->pipe))) & ~0xfffU) != ggtt)
+		intel_de_write(gXgKmsDisplay, _MMIO(XG_PLANE_SURF_1(gXgExtCrtc->pipe)), ggtt);
+	return (XG_KMS_OK);
+}
+
+/*
+ * X3 present(handle): pipe B scans KAPI scanout `handle` from byte `offset` (4 KiB aligned) at the plane's committed
+ * size and stride.  Handle 0 puts the placeholder back.  Cheap when nothing changed (one register read): the adapter
+ * calls it about once a second to undo an i915 commit or a resume that restored the placeholder.
+ */
+static unsigned int
+xg_x3_present(void *ctx, unsigned int handle, unsigned int offset)
+{
+	const struct drm_framebuffer *fb;
+	unsigned long long ggtt = 0, need, have = 0;
+	unsigned int slot, rc;
+
+	struct xg_x3_inst *x = xg_x3_ctx(ctx);
+
+	(void)x;
+	if (xg_i915_pm_is_suspended())
+		return (XG_KMS_ERR_NOT_READY);
+	if (!xg_kms_scanout_thread_ok())
+		return (XG_KMS_ERR_NOT_READY);
+	if ((offset & 0xfffU) != 0)
+		return (XG_KMS_ERR_BAD_ARGUMENT);
+	if (handle != 0) {
+		slot = XG_KMS_SCANOUT_HANDLE_SLOT(handle);
+		if ((handle & 0xffU) == 0 || slot >= XG_KMS_SCANOUT_MAX)
+			return (XG_KMS_ERR_BAD_ARGUMENT);
+		mutex_lock(&gXgScanoutLock);
+		if (gXgScanout[slot].used && gXgScanout[slot].handle == handle) {
+			ggtt = gXgScanout[slot].ggtt;
+			have = gXgScanout[slot].size;
+		}
+		mutex_unlock(&gXgScanoutLock);
+		if (ggtt == 0)
+			return (XG_KMS_ERR_NOT_FOUND);
+	}
+	if (!xg_x3_trylock(x))
+		return (XG_KMS_ERR_BUSY);	/* a commit is running; the adapter tries again */
+	fb = gXgX3Fb;
+	if (fb == NULL) {
+		xg_x3_unlock();
+		return (XG_KMS_ERR_NOT_READY);
+	}
+	need = (unsigned long long)fb->pitches[0] * fb->height;
+	if (handle != 0 && (ggtt + offset > 0xffffffffULL || (unsigned long long)offset + need > have)) {
+		xg_x3_unlock();
+		return (XG_KMS_ERR_BAD_ARGUMENT);
+	}
+	if (handle == 0) {
+		const struct intel_plane_state *ps = to_intel_plane_state(gXgExtCrtc->base.primary->state);
+
+		/* the committed placeholder back (nothing to do when the plane has no pinned fb) */
+		rc = ps->ggtt_vma != NULL ? xg_x3_write_surf_locked(intel_plane_ggtt_offset(ps) & ~0xfffU) : XG_KMS_OK;
+		gXgX3Surf = 0;
+	} else {
+		const unsigned int before = gXgX3Surf;
+
+		rc = xg_x3_write_surf_locked((unsigned int)(ggtt + offset));
+		if (rc == XG_KMS_OK && before != gXgX3Surf) {
+			char line[128];
+
+			gXgX3Presents++;
+			snprintf(line, sizeof(line), "kms: X3 present handle 0x%x +0x%x -> PLANE_SURF %c 0x%x (%ux%u pitch %u)",
+			    handle, offset, pipe_name(gXgExtCrtc->pipe), gXgX3Surf, fb->width, fb->height, fb->pitches[0]);
+			xg_disp_line(gXgKmsDisplay, line);
+		}
+	}
+	xg_x3_unlock();
+	return (rc);
+}
+
+/*
+ * X3 set_mode(n): a modeset of pipe B onto captured mode n with a placeholder of that size (the adapter presents its
+ * scanout again afterwards).  The X2 health check guards pipe A; a refused or unhealthy commit goes back to the
+ * previous mode.  ~100 ms .. 1 s, sleeps.
+ */
+static unsigned int
+xg_x3_set_mode(void *ctx, unsigned int n)
+{
+	struct intel_display *display = gXgKmsDisplay;
+	struct drm_framebuffer *fb;
+	const struct drm_display_mode *m;
+	char line[160];
+	int ret, urep;
+	u64 t0;
+
+	struct xg_x3_inst *x = xg_x3_ctx(ctx);
+
+	(void)x;
+	if (xg_i915_pm_is_suspended())
+		return (XG_KMS_ERR_NOT_READY);
+	if (!gXgX3On || display == NULL)
+		return (XG_KMS_ERR_NOT_READY);
+	xg_x3_lock(x);
+	if (!gXgX3Link) {		/* X3k: unplugged */
+		xg_x3_unlock();
+		return (XG_KMS_ERR_NOT_READY);
+	}
+	if (n >= gXgX3ModeCount) {	/* X4: checked under the lock (the hotplug worker replaces the list) */
+		xg_x3_unlock();
+		return (XG_KMS_ERR_BAD_ARGUMENT);
+	}
+	if ((int)n == gXgX3ModeCur) {
+		xg_x3_unlock();
+		return (XG_KMS_OK);
+	}
+	m = gXgX3Modes[n];
+	fb = xg_kms_x3_fb(display, m->hdisplay, m->vdisplay);
+	if (IS_ERR(fb)) {
+		xg_x3_unlock();
+		return (XG_KMS_ERR_NO_MEMORY);
+	}
+	urep = !READ_ONCE(gXgKmsCrtc->cpu_fifo_underrun_disabled);
+	gXgX3Surf = 0;		/* the commit puts the placeholder on the plane */
+	t0 = ktime_get_ns();
+	ret = xg_kms_ext_commit(display, gXgExtCrtc, gXgExtConn, m, gXgAudioEldBytes > 0, fb);
+	if (ret != 0 && gXgAudioEldBytes > 0)
+		ret = xg_kms_ext_commit(display, gXgExtCrtc, gXgExtConn, m, 0, fb);
+	if (ret == 0 && xg_kms_ext_health(display, gXgExtCrtc, (ktime_get_ns() - t0) / 1000, urep) != 0)
+		ret = -EIO;
+	if (ret == 0) {
+		drm_framebuffer_put(gXgX3Fb);
+		gXgX3Fb = fb;
+		gXgX3ModeCur = (int)n;
+		if (gXgAudioEldBytes > 0 && to_intel_crtc_state(gXgExtCrtc->base.state)->has_audio) {
+			/* x3: the audio commit invalidated the hardware ELD (hsw_audio_codec_enable); write it again */
+			xg_disp_line(display, "audio: A2 X3 set_mode: ELD rewritten for the new mode");
+			xg_audio_ext_eld(display, gXgExtCrtc);
+		}
+	} else {
+		/* back to the mode that worked, on its own placeholder */
+		const struct drm_display_mode *old = gXgX3Modes[gXgX3ModeCur];
+
+		drm_framebuffer_put(fb);
+		(void)xg_kms_ext_commit(display, gXgExtCrtc, gXgExtConn, old, 0, gXgX3Fb);
+	}
+	xg_kms_update_joiner();
+	snprintf(line, sizeof(line), "kms: X3 set_mode %u %dx%d@%d -> %d in %llu us", n, m->hdisplay, m->vdisplay,
+	    drm_mode_vrefresh(m), ret, (unsigned long long)((ktime_get_ns() - t0) / 1000));
+	xg_disp_line(display, line);
+	xg_x3_unlock();
+	return (ret == 0 ? XG_KMS_OK : XG_KMS_ERR_UNSUPPORTED);
+}
+
+/* X3: as E3's waitVblank, for pipe B */
+static unsigned int
+xg_x3_wait_vblank(void *ctx, unsigned long long last, unsigned int timeout_us, unsigned long long *count_out,
+    unsigned long long *age_ns_out)
+{
+	struct drm_crtc *crtc;
+	struct drm_vblank_crtc *vb;
+	ktime_t t;
+	s64 age;
+	u64 c;
+
+	struct xg_x3_inst *x = xg_x3_ctx(ctx);
+
+	(void)x;
+	if (xg_i915_pm_is_suspended())
+		return (XG_KMS_ERR_NOT_READY);
+	if (count_out == NULL || age_ns_out == NULL || timeout_us == 0 || timeout_us > 1000000U)
+		return (XG_KMS_ERR_BAD_ARGUMENT);
+	if (!gXgX3On || x->crtc == NULL)
+		return (XG_KMS_ERR_NOT_READY);
+	crtc = &x->crtc->base;
+	if (drm_crtc_vblank_get(crtc) != 0)
+		return (XG_KMS_ERR_BUSY);
+	vb = drm_crtc_vblank_crtc(crtc);
+	(void)wait_event_timeout(vb->queue, drm_crtc_vblank_count(crtc) != last || !READ_ONCE(vb->enabled),
+	    usecs_to_jiffies(timeout_us));
+	c = drm_crtc_vblank_count_and_time(crtc, &t);
+	drm_crtc_vblank_put(crtc);
+	age = ktime_to_ns(ktime_sub(ktime_get(), t));
+	*count_out = c;
+	*age_ns_out = age > 0 ? (unsigned long long)age : 0;
+	return (c != last ? XG_KMS_OK : XG_KMS_ERR_BUSY);
+}
+
+/*
+ * X3 fallback (hardware 12-15 18:29: XeGfxDisplay 0.6.0 refused the KAPI and never presented, so pipe B scanned its
+ * empty placeholder -- a black monitor with the backlight on).  If no XeGfxExtFramebuffer has presented a surface
+ * XG_X3_WATCH_MS after the extended commit, pipe B becomes the X1 mirror instead: the same mode, the panel's
+ * placeholder letterboxed on its plane, gXgExtOn = 1 so the accel's J1 path writes PLANE_SURF_1_B with every frame.
+ * gXgX3On goes to 0 first, so a late adapter gets NOT_READY from getInfo/present and stays out (macOS keeps one display).
+ */
+#include <linux/workqueue.h>
+#define XG_X3_WATCH_MS		30000U
+static struct delayed_work	gXgX3Watch;
+static int			gXgX3WatchInit;
+
+static void
+xg_x3_watch_fn(struct work_struct *w)
+{
+	struct intel_display *display = gXgKmsDisplay;
+	struct intel_crtc *crtc = gXgX3Inst[0].crtc;
+	const struct drm_display_mode *m;
+	char line[192];
+	int ret, urep, audio;
+	u64 t0;
+
+	(void)w;
+	if (display == NULL || crtc == NULL || gXgX3Inst[0].conn == NULL)
+		return;
+	if (xg_i915_pm_is_suspended()) {
+		schedule_delayed_work(&gXgX3Watch, msecs_to_jiffies(5000));
+		return;
+	}
+	mutex_lock(&gXgKmsModeLock);
+	if (!gXgX3On || gXgX3Presents != 0 || gXgX3ModeCur < 0) {
+		mutex_unlock(&gXgKmsModeLock);
+		return;
+	}
+	gXgX3On = 0;		/* the extended display is given up for this boot */
+	gXgX3Surf = 0;
+	m = gXgX3Modes[gXgX3ModeCur];
+	urep = !READ_ONCE(gXgKmsCrtc->cpu_fifo_underrun_disabled);
+	audio = gXgAudioEldBytes > 0;
+	t0 = ktime_get_ns();
+	ret = xg_kms_ext_commit(display, crtc, gXgExtConn, m, audio, NULL);	/* NULL: the panel's placeholder, letterboxed */
+	if (ret != 0 && audio)
+		ret = xg_kms_ext_commit(display, crtc, gXgExtConn, m, 0, NULL);
+	if (ret == 0 && xg_kms_ext_health(display, crtc, (ktime_get_ns() - t0) / 1000, urep) != 0) {
+		if (xg_kms_ext_off(display, crtc, gXgExtConn) == 0 && urep)
+			intel_set_cpu_fifo_underrun_reporting(to_i915(display->drm), gXgKmsCrtc->pipe, true);
+		ret = -EIO;
+	}
+	if (ret == 0)
+		gXgExtOn = 1;	/* X1: J1 now keeps PLANE_SURF_1_B on every frame */
+	xg_kms_update_joiner();
+	snprintf(line, sizeof(line), "kms: X3 no extended framebuffer presented in %u s: pipe %c falls back to the X1 mirror "
+	    "-> %d%s", XG_X3_WATCH_MS / 1000U, pipe_name(crtc->pipe), ret, ret == 0 ? "" : " (pipe B off)");
+	xg_disp_line(display, line);
+	mutex_unlock(&gXgKmsModeLock);
+}
+
+/* ---- X3k: the hotplug poll ---------------------------------------------------------------------------------------- */
+static struct delayed_work	gXgX3Hp;
+static int			gXgX3HpInit;
+
+/*
+ * X3k / X4: one instance's step of the hotplug poll, gXgKmsModeLock held and gXgX3C selected.  A linked instance watches
+ * its connector for an unplug (two dead samples).  An unlinked one takes its own connector back when it is live again,
+ * and at ext=3 (X4) also any other external connector no other instance holds (two live samples of the same one).
+ */
+static int
+xg_x3_conn_taken(const struct xg_x3_inst *self, const struct intel_connector *c)
+{
+	unsigned int i;
+
+	for (i = 0; i < gXgX3NInst; i++)
+		if (&gXgX3Inst[i] != self && gXgX3Inst[i].conn == c)
+			return (1);
+	return (0);
+}
+
+static void
+xg_x3_hp_one(struct intel_display *display)
+{
+	struct intel_crtc *crtc = gXgExtCrtc;
+	struct intel_connector *conn = gXgExtConn, *cand = NULL;
+	struct intel_encoder *enc;
+	char line[200];
+	unsigned int i;
+
+	if (crtc == NULL)
+		return;
+	if (gXgX3HpSlept) {
+		gXgX3HpSlept = 0;
+		snprintf(line, sizeof(line), "kms: X3k wake: re-checking the external connector (pipe %c)",
+		    pipe_name(crtc->pipe));
+		xg_disp_line(display, line);
+	}
+	if (gXgX3Link) {
+		if (conn == NULL || (enc = intel_attached_encoder(conn)) == NULL)
+			return;
+		if (intel_digital_port_connected(enc)) {
+			gXgX3HpMiss = 0;
+			return;
+		}
+		if (++gXgX3HpMiss < 2)	/* two equal samples in a row (~2 s) before anything changes */
+			return;
+		gXgX3HpMiss = 0;
+		{
+			const int ret = xg_kms_ext_off(display, crtc, conn);
+
+			gXgAudioEldBytes = 0;	/* X3k + audio: the pin's ELD went with the pipe (the disable cleared ELD valid) */
+			gXgX3Link = 0;
+			gXgX3Surf = 0;
+			gXgX3Gen++;
+			snprintf(line, sizeof(line), "kms: X3k %s unplugged: pipe %c off -> %d (gen %u)", conn->base.name,
+			    pipe_name(crtc->pipe), ret, gXgX3Gen);
+			xg_disp_line(display, line);
+			xg_kms_update_joiner();	/* X4: the other extended pipe gets its surface back */
+		}
+		return;
+	}
+	if (conn != NULL && (enc = intel_attached_encoder(conn)) != NULL && intel_digital_port_connected(enc))
+		cand = conn;
+	for (i = 0; cand == NULL && (gXgX3Multi || conn == NULL) && i < gXgX3NCand; i++) {	/* X6: never bound */
+		struct intel_connector *c = gXgX3Cand[i];
+
+		if (c == conn || xg_x3_conn_taken(gXgX3C, c))
+			continue;
+		enc = intel_attached_encoder(c);
+		if (enc == NULL || !(enc->base.possible_crtcs & drm_crtc_mask(&crtc->base)))
+			continue;
+		if (intel_digital_port_connected(enc))
+			cand = c;
+	}
+	if (cand == NULL) {
+		gXgX3HpMiss = 0;
+		gXgX3HpCand = NULL;
+		return;
+	}
+	if (cand != gXgX3HpCand) {
+		gXgX3HpCand = cand;
+		gXgX3HpMiss = 1;
+		return;
+	}
+	if (++gXgX3HpMiss < 2)
+		return;
+	if (gXgX3HpRetryAt && (int)(gXgX3HpTicks - (unsigned int)gXgX3HpRetryAt) < 0)
+		return;	/* a failed replug is retried every 5 s, not every second */
+	gXgX3HpMiss = 0;
+	conn = cand;
+	gXgExtConn = conn;	/* X4: this pipe now serves that connector */
+	{
+		struct drm_device *dev = display->drm;
+		struct drm_connector *dc = &conn->base;
+		struct drm_framebuffer *fb;
+		const struct drm_display_mode *m;
+		int pick, n, ret, urep, audio;
+		u64 t0;
+
+		mutex_lock(&dev->mode_config.mutex);
+		dc->force = DRM_FORCE_UNSPECIFIED;
+		(void)drm_helper_probe_detect(dc, NULL, false);
+		n = dc->funcs->fill_modes(dc, 8192, 8192);
+		pick = conn->detect_edid != NULL ? xg_kms_x3_capture(display, dc, conn) : -1;
+		mutex_unlock(&dev->mode_config.mutex);
+		/* the capture replaced the mode list: the indexes getInfo/getMode hand out must follow it at once */
+		if (conn->detect_edid != NULL) {
+			gXgX3ModeCur = gXgX3ModePref = pick;	/* -1: getInfo answers NOT_READY (the adapter stays offline) */
+			gXgX3Gen++;
+		}
+		if (pick < 0) {
+			gXgX3HpRetryAt = (int)gXgX3HpTicks + 5;
+			snprintf(line, sizeof(line), "kms: X3k %s plugged but no usable mode (edid %d, modes %d): retry in 5 s",
+			    dc->name, conn->detect_edid != NULL, n);
+			xg_disp_line(display, line);
+			return;
+		}
+		m = gXgX3Modes[pick];
+		fb = xg_kms_x3_fb(display, m->hdisplay, m->vdisplay);
+		if (IS_ERR(fb)) {
+			gXgX3HpRetryAt = (int)gXgX3HpTicks + 5;
+			xg_disp_line(display, "kms: X3k replug: no placeholder framebuffer; retry in 5 s");
+			return;
+		}
+		urep = !READ_ONCE(gXgKmsCrtc->cpu_fifo_underrun_disabled);
+		xg_kms_ext_prepare(display, crtc);
+		t0 = ktime_get_ns();
+		/* X3k + audio (A2/A3): the replug commit asks for audio as the boot commit does; refused -> without */
+		audio = xg_display_audio_level() >= 2;
+		ret = xg_kms_ext_commit(display, crtc, conn, m, audio, fb);
+		if (ret != 0 && audio) {
+			audio = 0;
+			ret = xg_kms_ext_commit(display, crtc, conn, m, 0, fb);
+		}
+		if (ret == 0 && xg_kms_ext_health(display, crtc, (ktime_get_ns() - t0) / 1000, urep) != 0) {
+			(void)xg_kms_ext_off(display, crtc, conn);
+			ret = -EIO;
+		}
+		if (ret == 0) {
+			if (gXgX3Fb != NULL)
+				drm_framebuffer_put(gXgX3Fb);
+			gXgX3Fb = fb;
+			gXgX3ModeCur = gXgX3ModePref = pick;
+			gXgX3Surf = 0;
+			gXgX3Link = 1;
+			gXgX3HpRetryAt = 0;
+			gXgX3Gen++;
+			xg_kms_update_joiner();
+			if (audio && to_intel_crtc_state(crtc->base.state)->has_audio) {
+				xg_disp_line(display, "audio: A2 X3k replug: ELD written for the new monitor");
+				xg_audio_ext_eld(display, crtc);	/* hardware ELD + codec wake pulse (x3) */
+			}
+		} else {
+			drm_framebuffer_put(fb);
+			gXgX3HpRetryAt = (int)gXgX3HpTicks + 5;
+			xg_kms_update_joiner();	/* X4: the other extended pipe gets its surface back */
+		}
+		snprintf(line, sizeof(line), "kms: X3k %s replugged: %dx%d@%d, %u mode(s), EDID %u B -> %d (gen %u)", dc->name,
+		    m->hdisplay, m->vdisplay, drm_mode_vrefresh(m), gXgX3ModeCount, gXgX3EdidLen, ret, gXgX3Gen);
+		xg_disp_line(display, line);
+	}
+}
+
+static void
+xg_x3_hp_fn(struct work_struct *w)
+{
+	struct intel_display *display = gXgKmsDisplay;
+	unsigned int i;
+
+	(void)w;
+	if (display == NULL || gXgX3Inst[0].crtc == NULL || !READ_ONCE(gXgX3On))	/* X6: conn may still be NULL */
+		return;		/* the X3 watchdog fell back to the mirror, or X3 never came up: stop polling */
+	if (xg_i915_pm_is_suspended()) {
+		/*
+		 * X3k sleep (with S2: from the first suspend step to the end of resume): no register is read.  The poll keeps
+		 * its 1 s cadence, and the first sample after wake compares the live state with the link state again, so a
+		 * monitor unplugged or plugged in while the machine slept is handled like a runtime unplug / replug.
+		 */
+		for (i = 0; i < gXgX3NInst; i++) {
+			gXgX3Inst[i].hpmiss = 0;
+			gXgX3Inst[i].hpslept = 1;
+		}
+		goto again;
+	}
+	gXgX3HpTicks++;
+	mutex_lock(&gXgKmsModeLock);
+	for (i = 0; i < gXgX3NInst; i++) {
+		gXgX3C = &gXgX3Inst[i];
+		xg_x3_hp_one(display);
+	}
+	gXgX3C = &gXgX3Inst[0];
+	mutex_unlock(&gXgKmsModeLock);
+again:
+	schedule_delayed_work(&gXgX3Hp, msecs_to_jiffies(1000));
+}
+
+struct xg_x3_kapi {
+	unsigned int	magic, version, size, flags;
+	unsigned int	(*get_info)(void *, struct xg_x3_info *);
+	unsigned int	(*get_edid)(void *, void *, unsigned int, unsigned int *);
+	unsigned int	(*get_mode)(void *, unsigned int, struct xg_x3_mode *);
+	unsigned int	(*set_mode)(void *, unsigned int);
+	unsigned int	(*present)(void *, unsigned int, unsigned int);
+	unsigned int	(*wait_vblank)(void *, unsigned long long, unsigned int, unsigned long long *,
+			    unsigned long long *);
+	unsigned long long reserved[8];
+	void		*ctx;
+};
+
+_Static_assert(sizeof(struct xg_x3_kapi) == 136, "xg_x3_kapi must stay 136 bytes");
+
+static const struct xg_x3_kapi gXgX3Kapi[XG_X3_MAX_INST] = {
+    {
+	.magic = XG_X3_KAPI_MAGIC,
+	.version = XG_X3_KAPI_VERSION,
+	.size = sizeof(struct xg_x3_kapi),
+	.flags = 0,
+	.get_info = xg_x3_get_info,
+	.get_edid = xg_x3_get_edid,
+	.get_mode = xg_x3_get_mode,
+	.set_mode = xg_x3_set_mode,
+	.present = xg_x3_present,
+	.wait_vblank = xg_x3_wait_vblank,
+	.ctx = &gXgX3Inst[0],
+    },
+    {
+	.magic = XG_X3_KAPI_MAGIC,
+	.version = XG_X3_KAPI_VERSION,
+	.size = sizeof(struct xg_x3_kapi),
+	.flags = 0,
+	.get_info = xg_x3_get_info,
+	.get_edid = xg_x3_get_edid,
+	.get_mode = xg_x3_get_mode,
+	.set_mode = xg_x3_set_mode,
+	.present = xg_x3_present,
+	.wait_vblank = xg_x3_wait_vblank,
+	.ctx = &gXgX3Inst[1],
+    },
+};
+
+const void *xg_display_ext_kapi(void);
+const void *
+xg_display_ext_kapi(void)
+{
+	return (gXgX3On ? (const void *)&gXgX3Kapi[0] : NULL);
+}
+
+/* X4: the table for extended instance n (0: pipe B, 1: pipe C at ext=3), NULL when that instance is not set up */
+const void *xg_display_ext_kapi_n(unsigned int n);
+const void *
+xg_display_ext_kapi_n(unsigned int n)
+{
+	if (!gXgX3On || n >= gXgX3NInst || gXgX3Inst[n].crtc == NULL)
+		return (NULL);
+	return (&gXgX3Kapi[n]);
+}
+
+void xg_display_ext_nub_publish_n(unsigned int n);	/* xg_kext.cpp: XeGfxExtDisplayNub n (fb-index n + 1) */
+
+/*
+ * X4: instance 1 (pipe C) when the setup filled it, or else idle: no connector yet, link 0, two stand-in modes
+ * (3840x2160@60 and 1920x1080@60, CEA timings) and a 3840x2160 placeholder that is never committed.  Its
+ * XeGfxExtFramebuffer then starts offline with a scanout large enough for a 4K monitor, and the hotplug poll gives
+ * pipe C to the first external connector that turns live and is not pipe B's.
+ */
+static int
+xg_x3_idle_setup(struct intel_display *display, unsigned int idx, struct intel_crtc *crtc)
+{
+	static const int t[2][9] = {
+		{ 594000, 3840, 4016, 4104, 4400, 2160, 2168, 2178, 2250 },
+		{ 148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125 },
+	};
+	struct xg_x3_inst *x = &gXgX3Inst[idx];
+	struct drm_framebuffer *fb;
+	char line[160];
+	unsigned int i;
+
+	if (x->crtc != NULL)
+		return (0);	/* a second display was connected at boot */
+	mutex_lock(&gXgKmsModeLock);
+	gXgX3C = x;
+	for (i = 0; i < x->modecount; i++)	/* a connector that was probed for pipe C but not committed */
+		if (x->modes[i] != NULL)
+			drm_mode_destroy(display->drm, x->modes[i]);
+	x->modecount = 0;
+	for (i = 0; i < 2; i++) {
+		struct drm_display_mode *m = drm_mode_create(display->drm);
+
+		if (m == NULL)
+			break;
+		m->clock = t[i][0];
+		m->hdisplay = t[i][1];
+		m->hsync_start = t[i][2];
+		m->hsync_end = t[i][3];
+		m->htotal = t[i][4];
+		m->vdisplay = t[i][5];
+		m->vsync_start = t[i][6];
+		m->vsync_end = t[i][7];
+		m->vtotal = t[i][8];
+		m->flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC;
+		m->type = DRM_MODE_TYPE_DRIVER;
+		drm_mode_set_name(m);
+		x->modes[i] = m;
+		x->modecount = i + 1;
+	}
+	fb = x->modecount == 2 ? xg_kms_x3_fb(display, 3840, 2160) : ERR_PTR(-ENOMEM);
+	if (IS_ERR(fb)) {
+		for (i = 0; i < x->modecount; i++)
+			drm_mode_destroy(display->drm, x->modes[i]);
+		x->modecount = 0;
+		gXgX3C = &gXgX3Inst[0];
+		mutex_unlock(&gXgKmsModeLock);
+		xg_disp_line(display, "kms: X4 idle pipe setup failed");
+		return (-ENOMEM);
+	}
+	x->fb = fb;
+	x->modecur = x->modepref = 0;
+	x->link = 0;
+	x->edidlen = 0;
+	x->crtc = crtc;
+	x->conn = NULL;
+	gXgX3C = &gXgX3Inst[0];
+	mutex_unlock(&gXgKmsModeLock);
+	snprintf(line, sizeof(line), "kms: X4 pipe %c idle (no display for it at boot): waits for a live external connector "
+	    "(%u candidate(s))", pipe_name(crtc->pipe), gXgX3NCand);
+	xg_disp_line(display, line);
+	return (0);
+}
+
+/*
  * X1: once, on the probe thread right after the K2 commit.  No hotplug: the external display must be connected at
  * boot.  HPD may not be armed (K1 skips intel_hpd_init), so an HDMI connector the live status calls disconnected is
  * probed anyway with DDC (connector forced on); only a real EDID counts as connected.
@@ -2805,9 +4302,11 @@ xg_kms_ext_setup(struct intel_display *display)
 	struct drm_device *dev = display->drm;
 	struct drm_connector_list_iter it;
 	struct drm_connector *dc;
-	struct intel_crtc *crtc;
+	struct intel_crtc *crtc, *crtcs[XG_X3_MAX_INST] = { NULL, NULL };
 	char line[200];
 	int level = xg_display_ext_level(), done = 0;
+	const int x3 = xg_display_extend_level() >= 1;	/* X3: extended desktop instead of the mirror */
+	unsigned int k = 0;	/* X4: the instance the next connected connector goes to */
 
 	if (level < 1 || gXgKmsFb == NULL || gXgKmsCrtc == NULL)
 		return;
@@ -2816,20 +4315,37 @@ xg_kms_ext_setup(struct intel_display *display)
 		xg_disp_line(display, "kms: X1 skipped: pipe B missing, busy or joined");
 		return;
 	}
+	crtcs[0] = crtc;
+	if (x3 && level >= 3) {	/* X4: a second extended display on pipe C */
+		struct intel_crtc *c = intel_crtc_for_pipe(display, PIPE_C);
+
+		if (c == NULL || c == gXgKmsCrtc || to_intel_crtc_state(c->base.state)->hw.active)
+			xg_disp_line(display, "kms: X4 pipe C missing or busy: one extended display only");
+		else
+			crtcs[1] = c;
+	}
+	gXgX3Multi = crtcs[1] != NULL;
+	gXgX3NInst = gXgX3Multi ? 2U : 1U;
 	drm_connector_list_iter_begin(dev, &it);
 	drm_for_each_connector_iter(dc, &it) {
 		struct intel_connector *conn = to_intel_connector(dc);
 		struct intel_encoder *enc = intel_attached_encoder(conn);
-		const struct drm_display_mode *m;
-		int live, n, edid;
+		const struct drm_display_mode *m, *mirror_m;
+		struct drm_framebuffer *x3fb = NULL;
+		int live, n, edid, audio, ret, urep, x3pick = -1;
+		u64 t0;
 
-		if (done)
-			break;
 		if (dc->connector_type == DRM_MODE_CONNECTOR_eDP || enc == NULL)
 			continue;
 		if (dc->connector_type != DRM_MODE_CONNECTOR_HDMIA &&
 		    !(level >= 2 && dc->connector_type == DRM_MODE_CONNECTOR_DisplayPort))
 			continue;
+		if (x3 && gXgX3NCand < XG_X3_MAX_CAND)	/* X6: also with one pipe (cold hotplug) */
+			gXgX3Cand[gXgX3NCand++] = conn;	/* X4: the hotplug poll may give it a pipe later */
+		if (done)
+			continue;
+		gXgX3C = &gXgX3Inst[k];	/* X4: probe thread, nothing else uses the X3 state yet */
+		crtc = crtcs[k];
 		if (!(enc->base.possible_crtcs & drm_crtc_mask(&crtc->base)))
 			continue;
 		mutex_lock(&dev->mode_config.mutex);
@@ -2839,6 +4355,12 @@ xg_kms_ext_setup(struct intel_display *display)
 		n = dc->funcs->fill_modes(dc, 8192, 8192);
 		edid = conn->detect_edid != NULL;
 		m = edid ? xg_kms_ext_pick(dc) : NULL;
+		mirror_m = m;
+		if (x3 && m != NULL) {
+			x3pick = xg_kms_x3_capture(display, dc, conn);
+			if (x3pick >= 0)
+				m = gXgX3Modes[x3pick];
+		}
 		mutex_unlock(&dev->mode_config.mutex);
 		snprintf(line, sizeof(line), "kms: X1 connector %s encoder %s: live %d edid %d modes %d%s pick %dx%d@%d",
 		    dc->name, enc->base.name, live, edid, n, dc->force == DRM_FORCE_ON ? " (forced DDC probe)" : "",
@@ -2848,20 +4370,386 @@ xg_kms_ext_setup(struct intel_display *display)
 			dc->force = DRM_FORCE_UNSPECIFIED;
 			continue;
 		}
-		mutex_lock(&gXgKmsModeLock);
-		if (xg_kms_ext_commit(display, crtc, conn, m) == 0) {
+		if (x3pick >= 0) {
+			x3fb = xg_kms_x3_fb(display, m->hdisplay, m->vdisplay);
+			if (IS_ERR(x3fb)) {
+				snprintf(line, sizeof(line), "kms: X3 placeholder %dx%d failed (%ld): mirroring instead",
+				    m->hdisplay, m->vdisplay, PTR_ERR(x3fb));
+				xg_disp_line(display, line);
+				x3fb = NULL;
+			}
+		} else if (x3) {
+			xg_disp_line(display, "kms: X3 no usable extended mode (<= 3840x2400, 23..61 Hz): mirroring instead");
+		}
+		if (x3fb == NULL && k > 0) {	/* X4: the second pipe is never a mirror */
+			dc->force = DRM_FORCE_UNSPECIFIED;
+			continue;
+		}
+		if (x3fb == NULL)
+			m = mirror_m;	/* X1's own choice for the mirror */
+		if (m == NULL) {
+			dc->force = DRM_FORCE_UNSPECIFIED;
+			continue;
+		}
+		xg_x3_lock(&gXgX3Inst[k]);
+		urep = !READ_ONCE(gXgKmsCrtc->cpu_fifo_underrun_disabled);
+		xg_kms_ext_prepare(display, crtc);	/* X2 */
+		t0 = ktime_get_ns();
+		/* A2: with audio first; a refused audio commit falls back to the 743c6aac commit (audio off) */
+		audio = xg_display_audio_level() >= 2;
+		ret = xg_kms_ext_commit(display, crtc, conn, m, audio, x3fb);
+		if (ret != 0 && audio) {
+			audio = 0;
+			ret = xg_kms_ext_commit(display, crtc, conn, m, 0, x3fb);
+		}
+		/* X2: keep the eDP: a mirror that broke pipe A is taken down again (the internal panel wins) */
+		if (ret == 0 && xg_kms_ext_health(display, crtc, (ktime_get_ns() - t0) / 1000, urep) != 0) {
+			if (xg_kms_ext_off(display, crtc, conn) == 0 && urep)
+				intel_set_cpu_fifo_underrun_reporting(to_i915(display->drm), gXgKmsCrtc->pipe, true);
+			ret = -EIO;
+			audio = 0;
+			done = 1;	/* no second connector: one try per boot */
+		}
+		if (ret == 0 && x3fb != NULL) {
+			/* X3: pipe B is its own display; no J1/X1 mirror (gXgExtOn stays 0) */
+			gXgExtCrtc = crtc;
+			gXgExtConn = conn;
+			gXgX3Fb = x3fb;
+			gXgX3ModeCur = gXgX3ModePref = x3pick;
+			gXgX3Link = 1;
+			gXgX3On = 1;
+			xg_kms_update_joiner();
+			snprintf(line, sizeof(line), "kms: X3 extend ON pipe %c %s %dx%d@%d pitch %u, %u mode(s), EDID %u B",
+			    pipe_name(crtc->pipe), dc->name, m->hdisplay, m->vdisplay, drm_mode_vrefresh(m), x3fb->pitches[0],
+			    gXgX3ModeCount, gXgX3EdidLen);
+			xg_disp_line(display, line);
+			if (++k >= gXgX3NInst)	/* X4: both pipes have a display */
+				done = 1;
+		} else if (ret == 0) {
 			gXgExtCrtc = crtc;
 			gXgExtConn = conn;
 			gXgExtOn = 1;
 			xg_kms_update_joiner();	/* the delta, a new gen, the log line */
 			done = 1;
-		} else
+		} else {
+			if (x3fb != NULL)
+				drm_framebuffer_put(x3fb);
 			dc->force = DRM_FORCE_UNSPECIFIED;
-		mutex_unlock(&gXgKmsModeLock);
+		}
+		xg_x3_unlock();
+		if (ret == 0 && audio)
+			xg_audio_ext_eld(display, crtc);
 	}
 	drm_connector_list_iter_end(&it);
-	if (!done)
+	gXgX3C = &gXgX3Inst[0];
+	/*
+	 * X6 (cold hotplug, hardware 12-16 02:41): nothing connected at boot (or no commit worked, pipe A untouched).  With
+	 * the extended desktop on, pipe B starts idle as pipe C does (X4): its XeGfxExtFramebuffer starts offline, the
+	 * hotplug poll scans every external connector, and the first live one gets the whole X3 setup (EDID, modes, commit
+	 * with audio, ELD) at runtime.  The X3 watchdog is not armed (there was no boot display to fall back from).
+	 */
+	if (x3 && !gXgX3On && !gXgExtOn && !done && gXgX3NCand > 0 && xg_x3_idle_setup(display, 0, crtcs[0]) == 0) {
+		gXgX3On = 1;
+		gXgX3Cold = 1;
+		xg_disp_line(display, "kms: X6 cold hotplug: no external display at boot; pipe B idle, the hotplug poll will "
+		    "set it up on the first plug");
+	}
+	if (gXgX3Multi && (!gXgX3On || xg_x3_idle_setup(display, 1, crtcs[1]) != 0)) {
+		gXgX3Multi = 0;	/* X4: no extended display at all, or no idle instance: one pipe as before */
+		gXgX3NInst = 1;
+	}
+	if (!done && k == 0 && !gXgX3Cold)
 		xg_disp_line(display, "kms: X1 no external display mirrored (none connected at boot, or every commit refused)");
+	if (gXgX3On) {
+		xg_display_ext_nub_publish();	/* X3: the second IOFramebuffer's nub */
+		if (gXgX3Multi)
+			xg_display_ext_nub_publish_n(1);	/* X4: the third IOFramebuffer's nub (pipe C) */
+		if (!gXgX3WatchInit) {
+			INIT_DELAYED_WORK(&gXgX3Watch, xg_x3_watch_fn);
+			gXgX3WatchInit = 1;
+		}
+		if (!gXgX3Cold)	/* X6: no boot display to fall back from */
+			schedule_delayed_work(&gXgX3Watch, msecs_to_jiffies(XG_X3_WATCH_MS));
+		if (xg_display_hotplug_level() >= 1 || gXgX3Cold) {	/* X3k: unplug / replug at runtime (X6: always when cold) */
+			if (!gXgX3HpInit) {
+				INIT_DELAYED_WORK(&gXgX3Hp, xg_x3_hp_fn);
+				gXgX3HpInit = 1;
+			}
+			schedule_delayed_work(&gXgX3Hp, msecs_to_jiffies(5000));
+			xg_disp_line(display, "kms: X3k hotplug poll armed (1 s, live status, NVRAM xegfx-disp-hotplug=1)");
+		}
+	}
+}
+
+/*
+ * Fastboot (boot-arg xegfxfastboot, default 0 = the K2 boot commit exactly as before).  Without it the panel goes
+ * black at the takeover: the K2 commit is a full modeset (pipe, port and panel power off and on, ~1.1 s) onto a
+ * placeholder whose pages are zero, and it stays black until XeGfxDisplay's first present.
+ *   bit 0: copy the boot console image (boot.efi's logo and the kernel's progress bar, still on the GOP framebuffer)
+ *          into the placeholder before the commit, so the plane keeps showing the logo.
+ *   bit 1: when the firmware pipe already runs the panel's preferred mode, commit the read-out state with the
+ *          placeholder on the plane, as intel_initial_commit() does (i915 fastboot: a plane update or fastset, no
+ *          power cycle).  Refused or failed: the full 60 Hz modeset follows, as before.
+ * Only the preferred-mode boot path; a K4 boot (saved desktop differs) is unchanged.
+ */
+static int
+xg_kms_fastboot_level(void)
+{
+	int v = 0;
+
+	getenv_int("xegfxfastboot", &v);
+	return (v & 3);
+}
+
+extern int xg_boot_console(unsigned long long *phys, unsigned int *w, unsigned int *h, unsigned int *rowbytes,
+    unsigned int *depth);
+
+static void
+xg_kms_fastboot_copy(struct intel_display *display, struct drm_i915_gem_object *obj, const struct drm_framebuffer *fb)
+{
+	unsigned long long phys;
+	unsigned int w, h, rb, depth, y, pitch = fb->pitches[0];
+	u64 t0 = ktime_get_ns();
+	u8 *src, *dst;
+	char line[200];
+
+	if (obj == NULL || xg_boot_console(&phys, &w, &h, &rb, &depth) != 0) {
+		xg_disp_line(display, "kms: fastboot copy skipped: the boot console is not the firmware's any more");
+		return;
+	}
+	if (w != fb->width || h != fb->height || depth != 32 || rb < w * 4U || (u64)pitch * h > obj->base.size) {
+		snprintf(line, sizeof(line), "kms: fastboot copy skipped: console %ux%u depth %u rowbytes %u, plane %ux%u",
+		    w, h, depth, rb, fb->width, fb->height);
+		xg_disp_line(display, line);
+		return;
+	}
+	/* the console's own memory type (WC); the kernel keeps drawing the progress bar there until IOGraphics takes it */
+	src = ioremap_wc(phys, (unsigned long)rb * h);
+	if (src == NULL) {
+		xg_disp_line(display, "kms: fastboot copy skipped: console map failed");
+		return;
+	}
+	dst = i915_gem_object_pin_map_unlocked(obj, I915_MAP_WB);
+	if (IS_ERR(dst)) {
+		iounmap(src);
+		xg_disp_line(display, "kms: fastboot copy skipped: placeholder map failed");
+		return;
+	}
+	for (y = 0; y < h; y++)
+		memcpy(dst + (size_t)y * pitch, src + (size_t)y * rb, (size_t)w * 4U);
+	__i915_gem_object_flush_map(obj, 0, (unsigned long)pitch * h);	/* display reads uncached */
+	i915_gem_object_unpin_map(obj);
+	iounmap(src);
+	snprintf(line, sizeof(line), "kms: fastboot copy: console %ux%u rowbytes %u -> placeholder pitch %u in %llu us",
+	    w, h, rb, pitch, (unsigned long long)((ktime_get_ns() - t0) / 1000));
+	xg_disp_line(display, line);
+}
+
+/*
+ * fastboot bit 1 needs vblank interrupts on the inherited pipe.  K1 skips intel_sanitize_crtc(), which is where i915
+ * turns vblank on for every pipe the firmware lit (drm_crtc_vblank_reset + intel_crtc_vblank_on); a full modeset
+ * turns it on in crtc_enable, a fastset never does.  Without it every later commit on pipe A waited the 10 s
+ * flip_done timeout (12-17 02:53: readout commit, C1 cursor, A1 setPlane) and the plane was reprogrammed outside
+ * vblank evasion (white strips).  Do what sanitize does, then prove a vblank arrives within 100 ms; if none does,
+ * turn it off again and let the caller take the full modeset.
+ */
+static bool
+xg_kms_fastboot_vblank_on(struct intel_display *display, struct intel_crtc *crtc)
+{
+	const struct intel_crtc_state *cs = to_intel_crtc_state(crtc->base.state);
+	u64 c0, c1;
+	int i;
+	char line[160];
+
+	/*
+	 * 50: the pipe's DE interrupt enables.  gen8_de_irq_postinstall() sets IER only for pipes whose power domain
+	 * i915 already counted as on; at K1 that was not yet pipe A, and a full modeset sets it later through the
+	 * power well's post_enable.  A fastset never does, so vblank stayed silent (03:18: the counter moved once, from
+	 * the enable-time hardware read, and flip_done waited 10 s).  Do what post_enable does for this pipe.
+	 */
+	gen8_irq_power_well_post_enable(to_i915(display->drm), BIT(crtc->pipe));
+	drm_crtc_vblank_reset(&crtc->base);
+	intel_crtc_vblank_on(cs);
+	if (drm_crtc_vblank_get(&crtc->base) != 0) {
+		intel_crtc_vblank_off(cs);
+		xg_disp_line(display, "kms: fastboot skipped: vblank get failed on the firmware pipe");
+		return (false);
+	}
+	/* two counted interrupts, not one: enabling vblank already bumps the counter once from the hardware frame count */
+	c0 = drm_crtc_vblank_count(&crtc->base);
+	for (i = 0; i < 10 && drm_crtc_vblank_count(&crtc->base) < c0 + 2; i++)
+		msleep(10);
+	c1 = drm_crtc_vblank_count(&crtc->base);
+	drm_crtc_vblank_put(&crtc->base);
+	if (c1 < c0 + 2) {
+		intel_crtc_vblank_off(cs);
+		xg_disp_line(display, "kms: fastboot skipped: no vblank interrupts on the firmware pipe within 100 ms");
+		return (false);
+	}
+	snprintf(line, sizeof(line), "kms: fastboot vblank on: %s counter %llu -> %llu", crtc->base.name,
+	    (unsigned long long)c0, (unsigned long long)c1);
+	xg_disp_line(display, line);
+	return (true);
+}
+
+/* a fastset waits for one or two vblanks; anything near the 10 s flip_done timeout means it did not latch cleanly */
+#define XG_FASTBOOT_MAX_US	150000ULL
+
+/*
+ * 50: the fastset commit, nonblocking, with flip_done waited for at most 150 ms in real time.  Only a true fastset
+ * (no modeset) is committed: check first, -EAGAIN when i915 wants a modeset or an encoder refuses initial_fastset.
+ * If flip_done does not come in time, complete it ourselves so the next commit (the fallback modeset) does not wait
+ * drm's 10 s dependency timeout on it (03:18: 2 x 10 s); its event, if armed later, completes it again (harmless).
+ */
+static int
+xg_kms_fastboot_commit(struct intel_display *display, struct intel_crtc *crtc, struct drm_framebuffer *fb,
+    unsigned long long *us_out, const char **what)
+{
+	struct intel_plane *primary = to_intel_plane(crtc->base.primary);
+	struct drm_crtc_commit *commit = NULL;
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_atomic_state *state, *hold = NULL;
+	struct intel_crtc_state *cs;
+	struct drm_plane_state *ps;
+	struct intel_encoder *encoder;
+	u64 t0 = ktime_get_ns(), t1 = 0, t2 = 0;
+	int ret, hw = -1, wst = -1, inl = 0, dsb = -1;
+	struct drm_i915_private *i915 = to_i915(display->drm);
+	bool saved_dsb = i915->display.params.enable_dsb;
+
+	*what = "-";
+	/*
+	 * 53: no DSB for this commit.  A commit that only updates planes (no modeset, no fastset, no scaler) is
+	 * executed by the Display State Buffer (intel_atomic_dsb_finish: use_dsb) and its flip event is sent only from
+	 * the DSB interrupt (intel_update_crtc -> crtc->dsb_event -> intel_dsb_irq_handler).  No other commit in this
+	 * port takes that path (K2/K3 are modesets, the cursor is a legacy update); 04:55 showed the tail running past
+	 * 20 ms and never reaching flip_done.  Without DSB i915 uses vblank evasion + MMIO + intel_crtc_arm_vblank_event,
+	 * the path every other commit here uses.  Restored before returning.
+	 */
+	state = drm_atomic_state_alloc(display->drm);
+	if (state == NULL)
+		return (-ENOMEM);
+	i915->display.params.enable_dsb = false;
+	drm_modeset_acquire_init(&ctx, 0);
+	state->acquire_ctx = &ctx;
+	to_intel_atomic_state(state)->internal = true;
+retry:
+	cs = intel_atomic_get_crtc_state(state, crtc);
+	if (IS_ERR(cs)) {
+		ret = PTR_ERR(cs);
+		goto out;
+	}
+	ret = drm_atomic_add_affected_planes(state, &crtc->base);
+	if (ret)
+		goto out;
+	/*
+	 * 52: no color_mgmt_changed (intel_initial_commit sets it to load i915's default LUT).  With it, a no-modeset
+	 * commit sends its event from a drm_vblank_work (intel_crtc_needs_vblank_work) instead of arming it at
+	 * intel_pipe_update_end; the firmware's LUT is what the panel shows now anyway, and the colour path (K-colour)
+	 * programs WindowServer's gamma later.  The event then goes the way the K2 modeset's does.
+	 */
+	for_each_intel_encoder_mask(display->drm, encoder, cs->uapi.encoder_mask)
+		if (encoder->initial_fastset_check != NULL && !encoder->initial_fastset_check(encoder, cs)) {
+			ret = -EAGAIN;
+			goto out;
+		}
+	ps = drm_atomic_get_plane_state(state, &primary->base);
+	if (IS_ERR(ps)) {
+		ret = PTR_ERR(ps);
+		goto out;
+	}
+	ret = drm_atomic_set_crtc_for_plane(ps, &crtc->base);
+	if (ret)
+		goto out;
+	drm_atomic_set_fb_for_plane(ps, fb);
+	ps->src_x = ps->src_y = 0;
+	ps->src_w = (u32)fb->width << 16;
+	ps->src_h = (u32)fb->height << 16;
+	ps->crtc_x = ps->crtc_y = 0;
+	ps->crtc_w = fb->width;
+	ps->crtc_h = fb->height;
+	ret = drm_atomic_check_only(state);
+	if (ret == 0 && intel_crtc_needs_modeset(cs))
+		ret = -EAGAIN;	/* a modeset here would only repeat the fallback's blank, without its 8 bpc/DRRS rules */
+	if (ret == 0) {
+		*what = cs->update_pipe ? "fastset" : "unchanged";
+		t1 = ktime_get_ns();
+		hold = drm_atomic_state_get(state);	/* 52: keeps commit_work addressable after the commit returns */
+		ret = drm_atomic_nonblocking_commit(state);
+		t2 = ktime_get_ns();
+		if (ret == 0 && cs->uapi.commit != NULL)
+			commit = drm_crtc_commit_get(cs->uapi.commit);
+	}
+out:
+	if (ret == -EDEADLK) {
+		if (hold != NULL) {
+			drm_atomic_state_put(hold);
+			hold = NULL;
+		}
+		drm_atomic_state_clear(state);
+		drm_modeset_backoff(&ctx);
+		goto retry;
+	}
+	if (ret == 0)
+		gXgKmsCommitted = 1;
+	drm_atomic_state_put(state);
+	drm_modeset_drop_locks(&ctx);
+	drm_modeset_acquire_fini(&ctx);
+	if (commit != NULL) {
+		/*
+		 * 51: the 150 ms bound starts when the commit is queued.  drm_atomic_nonblocking_commit() pins the
+		 * placeholder for scanout before it returns (prepare_fb: 36.9 MB shmem object, cache level + GGTT bind),
+		 * while the panel still shows the firmware plane; 03:40 spent the whole budget there and gave up at 152 ms.
+		 */
+		/*
+		 * 52: 04:02 timed out with hw_done unset (i915 signals hw_done only after flip_done, so that alone does not
+		 * say whether the i915_flip work ever started).  After 20 ms, if commit_work is still only queued, take it
+		 * off the queue and run the commit tail here, as a blocking commit would; if it is running, keep waiting
+		 * up to the 150 ms bound.  The log says which (work state 2 = queued, 3 = running, 0 = done).
+		 */
+		if (wait_for_completion_timeout(&commit->flip_done, msecs_to_jiffies(20)) == 0 && hold != NULL) {
+			wst = atomic_read(&hold->commit_work.state);
+			if (cancel_work(&hold->commit_work)) {
+				inl = 1;
+				hold->commit_work.func(&hold->commit_work);	/* intel_atomic_commit_work: the tail */
+			}
+		}
+		if (!completion_done(&commit->flip_done) &&
+		    wait_for_completion_timeout(&commit->flip_done, usecs_to_jiffies(XG_FASTBOOT_MAX_US) + 1) == 0) {
+			hw = try_wait_for_completion(&commit->hw_done) ? 1 : 0;
+			complete_all(&commit->flip_done);
+			ret = -ETIMEDOUT;
+		}
+		drm_crtc_commit_put(commit);
+	}
+	if (hold != NULL) {
+		dsb = cs->use_dsb ? 1 : 0;	/* cs is held by hold; the tail sets use_dsb in intel_atomic_dsb_finish */
+		drm_atomic_state_put(hold);
+	}
+	i915->display.params.enable_dsb = saved_dsb;
+	*us_out = (ktime_get_ns() - t0) / 1000;
+	if (t1 != 0) {
+		char line[200];
+
+		snprintf(line, sizeof(line), "kms: fastboot timing: check %llu us, prepare+queue %llu us, flip_done wait %llu us; "
+		    "work state at 20 ms %d%s%s; use_dsb %d", (unsigned long long)((t1 - t0) / 1000),
+		    (unsigned long long)((t2 - t1) / 1000), (unsigned long long)((ktime_get_ns() - t2) / 1000), wst,
+		    inl ? ", tail run inline" : "", hw < 0 ? "" : hw ? "; hw_done yes" : "; hw_done no", dsb);
+		xg_disp_line(display, line);
+	}
+	return (ret);
+}
+
+/* fastboot bit 1: the firmware pipe drives the eDP in the preferred mode m */
+static bool
+xg_kms_fastboot_match(struct intel_crtc *active, struct intel_connector *edp, const struct drm_display_mode *m)
+{
+	const struct intel_crtc_state *s = to_intel_crtc_state(active->base.state);
+	const struct drm_display_mode *a = &s->hw.adjusted_mode;
+
+	return (edp->base.state != NULL && edp->base.state->crtc == &active->base && s->hw.active &&
+	    a->crtc_hdisplay == m->hdisplay && a->crtc_vdisplay == m->vdisplay && a->crtc_htotal == m->htotal &&
+	    a->crtc_vtotal == m->vtotal && abs(a->crtc_clock - m->clock) <= m->clock / 100 && !s->joiner_pipes);
 }
 
 void
@@ -3011,6 +4899,25 @@ xg_display_kms_check(struct intel_display *display)
 					}
 				}
 			}
+			if (booted == NULL && (xg_kms_fastboot_level() & 1))
+				xg_kms_fastboot_copy(display, gXgKmsObj, fb);
+			if (booted == NULL && (xg_kms_fastboot_level() & 2)) {
+				if (xg_kms_fastboot_match(active, edp, m)) {
+					if (xg_kms_fastboot_vblank_on(display, active)) {
+						unsigned long long us;
+						const char *what;
+						int rc = xg_kms_fastboot_commit(display, active, fb, &us, &what);
+						char line[160];
+
+						snprintf(line, sizeof(line), "kms: fastboot commit %s: %d, flip_done in %llu us%s", what, rc,
+						    us, rc == 0 ? "" : "; the full modeset instead");
+						xg_disp_line(display, line);
+						if (rc == 0)
+							booted = m;
+					}
+				} else
+					xg_disp_line(display, "kms: fastboot skipped: the firmware pipe is not the eDP's preferred mode");
+			}
 			if (booted == NULL) {
 				snprintf(tag, sizeof(tag), "%dx%d@%d/8bpc", m->hdisplay, m->vdisplay, drm_mode_vrefresh(m));
 				xg_kms_check_one(display, active, edp, fb, m, false, 8, true, tag);
@@ -3030,6 +4937,9 @@ xg_display_kms_check(struct intel_display *display)
 		wmb();
 		WRITE_ONCE(gXgKmsModesReady, 1);
 	}
+	/* A1 (HP): power the display audio codec for the HDA link (NVRAM xegfx-disp-audio >= 1; off: nothing) */
+	if (xg_display_kms_level() >= 3 && gXgKmsCommitted)
+		xg_audio_power_up(display);
 	/* X1 (HP): an external display connected at boot mirrors the desktop on pipe B */
 	if (xg_display_kms_level() >= 3 && gXgKmsCommitted)
 		xg_kms_ext_setup(display);

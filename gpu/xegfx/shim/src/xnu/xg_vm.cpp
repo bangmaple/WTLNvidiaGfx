@@ -80,6 +80,42 @@ xg_vm_x_alloc(unsigned long long size, unsigned long long physmask, int cache, v
 	return xg_vm_xnew(bmd, nullptr);
 }
 
+/*
+ * gpu-kernel-core16: npages of wired, zeroed RAM with no physical contiguity; pa[] gets each page's host physical
+ * address.  Without kIOMemoryPhysicallyContiguous, IOKernelAllocateWithPhysicalRestrict(contiguous false, maxPhys
+ * above the last page) calls kernel_memory_allocate(KMA_ZERO): vm_page_alloc_list() grabs free pages one by one and
+ * pmap_zero_page()s each.  The contiguous path (kmem_alloc_contig -> cpm_allocate) scans the vm_pages array under
+ * the global page-queue and free locks and may steal in-use pages; it gets slower as RAM fragments.  The mask keeps
+ * IOBMD on that same physical (wired, KMA_ZERO) path; MapperNone: the addresses are host physical.
+ */
+extern "C" xg_vm_xmem_t
+xg_vm_x_alloc_pages(unsigned int npages, void **kva, unsigned long long *pa)
+{
+	IOBufferMemoryDescriptor *bmd;
+	IOByteCount len;
+	addr64_t p;
+	unsigned int i = 0;
+
+	bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut | kIOMemoryMapperNone,
+	    ptoa_64(npages), 0xfffffffffffff000ULL);
+	if (bmd == nullptr)
+		return nullptr;
+	while (i < npages) {
+		len = 0;
+		p = bmd->getPhysicalSegment(ptoa_64(i), &len, kIOMemoryMapperNone);
+		if (p == 0 || (p & PAGE_MASK) != 0 || len < PAGE_SIZE) {
+			IOLog("XeGfx: vm: page %u of a %u-page buffer has no physical page (0x%llx, %llu)\n", i, npages,
+			    (unsigned long long)p, (unsigned long long)len);
+			bmd->release();
+			return nullptr;
+		}
+		for (; len >= PAGE_SIZE && i < npages; len -= PAGE_SIZE, p += PAGE_SIZE)
+			pa[i++] = p;
+	}
+	*kva = bmd->getBytesNoCopy();
+	return xg_vm_xnew(bmd, nullptr);
+}
+
 extern "C" xg_vm_xmem_t
 xg_vm_x_map_phys(unsigned long long pa, unsigned long long size, int cache, void **kva)
 {

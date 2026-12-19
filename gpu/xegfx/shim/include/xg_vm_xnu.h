@@ -30,6 +30,8 @@ int xg_vm_x_cachemode(void *va, unsigned long long len, int wc);
 /* wired, physically contiguous RAM below physmask (its low zero bits give the alignment) */
 xg_vm_xmem_t xg_vm_x_alloc(unsigned long long size, unsigned long long physmask, int cache, void **kva,
     unsigned long long *pa);
+/* core16: npages of wired, zeroed RAM, any physical layout; pa[] gets each page (xg_vm.cpp) */
+xg_vm_xmem_t xg_vm_x_alloc_pages(unsigned int npages, void **kva, unsigned long long *pa);
 /* kernel mapping of a physical range (device memory or RAM) */
 xg_vm_xmem_t xg_vm_x_map_phys(unsigned long long pa, unsigned long long size, int cache, void **kva);
 /* kernel VA reserved by a pageable buffer mapping, filled later by xg_vm_x_map_at() */

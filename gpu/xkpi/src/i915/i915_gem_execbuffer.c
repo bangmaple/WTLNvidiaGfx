@@ -2336,13 +2336,50 @@ static void eb_capture_list_clear(struct i915_execbuffer *eb)
 extern bool xg_is_surf_obj(const struct drm_i915_gem_object *obj);
 extern int xg_surf_sync_exec_eb(struct drm_i915_gem_object **objs, unsigned int count,
 				struct i915_request *rq, struct dma_fence *sig);
+extern int xg_surf_sync_on;
+extern void xg_surf_sync_note(unsigned int seen, unsigned int dropped);
+
+/*
+ * gpu-kernel-core15: every IOSurface object of the execbuffer takes part in the cross-process fence (xg_i915_map.c).
+ * ANV puts every memory object of the device into every execbuffer (avg ~110, up to 2044 objects here), so a
+ * WindowServer composite can carry far more than 64 IOSurface imports; core14 kept only the first 64 it met (the
+ * others got no wait and published nothing).  debug.xegfx_surf_sync: 2 = all (default), 1 = core14's 64, 0 = off.
+ */
+static int xg_surf_sync_eb(struct i915_execbuffer *eb, unsigned int count,
+			   struct i915_request *rq, struct dma_fence *sig)
+{
+	struct drm_i915_gem_object *stack[64], **objs = stack;
+	const int mode = READ_ONCE(xg_surf_sync_on);
+	unsigned int n = 0, k = 0, cap, i;
+	int err;
+
+	if (mode <= 0)
+		return 0;
+	for (i = 0; i < count; i++)
+		if (xg_is_surf_obj(eb->vma[i].vma->obj))
+			n++;
+	if (n == 0)
+		return 0;
+	cap = mode == 1 ? ARRAY_SIZE(stack) : n;
+	if (cap > ARRAY_SIZE(stack)) {
+		objs = kvmalloc_array(cap, sizeof(*objs), I915_FENCE_GFP);
+		if (objs == NULL)
+			return -ENOMEM;
+	}
+	for (i = count; i-- > 0 && k < cap;)	/* core14's order: last object first */
+		if (xg_is_surf_obj(eb->vma[i].vma->obj))
+			objs[k++] = eb->vma[i].vma->obj;
+	xg_surf_sync_note(n, n - k);
+	err = xg_surf_sync_exec_eb(objs, k, rq, sig);
+	if (objs != stack)
+		kvfree(objs);
+	return err;
+}
 
 static int eb_move_to_gpu(struct i915_execbuffer *eb)
 {
 	const unsigned int count = eb->buffer_count;
 	unsigned int i = count;
-	struct drm_i915_gem_object *surf_objs[64];
-	unsigned int n_surf = 0;
 	int err = 0, j;
 	const u64 xg_t = xg_eb_t();
 
@@ -2387,9 +2424,6 @@ static int eb_move_to_gpu(struct i915_execbuffer *eb)
 			atomic64_add(obj->base.size, &xg_eb_clflush_bytes);
 		}
 
-		if (xg_is_surf_obj(obj) && n_surf < 64)
-			surf_objs[n_surf++] = obj;
-
 		/* We only need to await on the first request */
 		if (err == 0 && !(flags & EXEC_OBJECT_ASYNC)) {
 			err = i915_request_await_object
@@ -2413,12 +2447,12 @@ static int eb_move_to_gpu(struct i915_execbuffer *eb)
 		}
 	}
 
-	if (err == 0 && n_surf > 0) {
+	if (err == 0) {
 		struct i915_request *first_rq = eb_find_first_request_added(eb);
 		struct dma_fence *sig = eb->composite_fence ?
 			eb->composite_fence : &first_rq->fence;
 
-		err = xg_surf_sync_exec_eb(surf_objs, n_surf, first_rq, sig);
+		err = xg_surf_sync_eb(eb, count, first_rq, sig);
 	}
 
 #ifdef CONFIG_MMU_NOTIFIER

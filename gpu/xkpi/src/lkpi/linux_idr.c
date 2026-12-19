@@ -247,6 +247,26 @@ idr_remove_all(struct idr *idr)
 	IDR_UNLOCK(idr);
 }
 
+/*
+ * XeGfx (core-idrfix): a userland handle that is not allocated is an error, not a panic. Linux's idr_remove() returns
+ * NULL for it (drm_syncobj_destroy -> -EINVAL, drm_gem_handle_delete -> -EINVAL); FreeBSD panicked "idr_remove: Item
+ * %d not allocated" (2026-12-15 04:51, venc_e2e: DRM_IOCTL_SYNCOBJ_DESTROY on a stale handle). The leaf is checked
+ * BEFORE the free-space bitmaps are touched: FreeBSD's walk set them first, so continuing after the check would leave
+ * full layers marked free and a later idr_get_new() would panic "Invalid leaf state". Negative ids (u32 handles above
+ * INT_MAX) are never allocated; FreeBSD masked them onto a valid id.
+ */
+static inline struct idr_layer *idr_find_layer_locked(struct idr *idr, int id);
+static int xg_idr_bad_logged;
+
+static void
+xg_idr_bad(const char *fn, struct idr *idr, int id)
+{
+	if (xg_idr_bad_logged < 8) {
+		xg_idr_bad_logged++;
+		printf("xegfx: %s: item %d not allocated (idr %p) - ignored, as Linux does\n", fn, id, idr);
+	}
+}
+
 static void *
 idr_remove_locked(struct idr *idr, int id)
 {
@@ -255,11 +275,13 @@ idr_remove_locked(struct idr *idr, int id)
 	int layer;
 	int idx;
 
-	id &= MAX_ID_MASK;
+	if (id < 0 || idr_find_layer_locked(idr, id) == NULL ||
+	    (idr_find_layer_locked(idr, id)->bitmap & (1 << (id & IDR_MASK))) != 0) {
+		xg_idr_bad("idr_remove", idr, id);
+		return (NULL);
+	}
 	il = idr->top;
 	layer = idr->layers - 1;
-	if (il == NULL || id > idr_max(idr))
-		return (NULL);
 	/*
 	 * Walk down the tree to this item setting bitmaps along the way
 	 * as we know at least one item will be free along this path.
@@ -271,14 +293,6 @@ idr_remove_locked(struct idr *idr, int id)
 		layer--;
 	}
 	idx = id & IDR_MASK;
-	/*
-	 * At this point we've set free space bitmaps up the whole tree.
-	 * We could make this non-fatal and unwind but linux dumps a stack
-	 * and a warning so I don't think it's necessary.
-	 */
-	if (il == NULL || (il->bitmap & (1 << idx)) != 0)
-		panic("idr_remove: Item %d not allocated (%p, %p)\n",
-		    id, idr, il);
 	res = il->ary[idx];
 	il->ary[idx] = NULL;
 	il->bitmap |= 1 << idx;
@@ -324,7 +338,7 @@ idr_replace(struct idr *idr, void *ptr, int id)
 	int idx;
 
 	IDR_LOCK(idr);
-	il = idr_find_layer_locked(idr, id);
+	il = id < 0 ? NULL : idr_find_layer_locked(idr, id);	/* XeGfx: no masking of negative ids */
 	idx = id & IDR_MASK;
 
 	/* Replace still returns an error if the item was not allocated. */
@@ -345,7 +359,7 @@ idr_find_locked(struct idr *idr, int id)
 	void *res;
 
 	IDR_LOCK_ASSERT(idr);
-	il = idr_find_layer_locked(idr, id);
+	il = id < 0 ? NULL : idr_find_layer_locked(idr, id);	/* XeGfx: no masking of negative ids */
 	if (il != NULL)
 		res = il->ary[id & IDR_MASK];
 	else

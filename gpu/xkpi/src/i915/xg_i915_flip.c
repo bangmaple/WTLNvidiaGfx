@@ -50,16 +50,24 @@ xg_flip_init(unsigned long long surface_bytes, unsigned int slots, unsigned long
 	if ((ggtt = xg_flip_ggtt(&i915)) == NULL)
 		return (-ENODEV);
 	size = round_up(surface_bytes, I915_GTT_PAGE_SIZE);
-	if (gXgFlipSlots != 0 && gXgFlipBytes >= size) {	/* already reserved, large enough */
+	if (slots > XG_FLIP_MAX_SLOTS)
+		slots = XG_FLIP_MAX_SLOTS;
+	if (gXgFlipSlots != 0 && gXgFlipBytes < size)
+		return (-ENOSPC);	/* X5: the slots are one size; never re-insert nodes that are already in the GGTT */
+	if (gXgFlipSlots != 0 && slots <= gXgFlipSlots) {	/* already reserved, large enough */
 		for (i = 0; i < gXgFlipSlots; i++)
 			ggtt_out[i] = gXgFlipNode[i].start;
 		*count_out = gXgFlipSlots;
 		return (0);
 	}
-	if (slots > XG_FLIP_MAX_SLOTS)
-		slots = XG_FLIP_MAX_SLOTS;
+	/* X5 (extdisp-extend): grow the set -- the external displays' zero-copy flips take slots after the panel's */
+	if (gXgFlipSlots != 0)
+		size = gXgFlipBytes;
+	done = gXgFlipSlots;
+	for (i = 0; i < done; i++)
+		ggtt_out[i] = gXgFlipNode[i].start;
 	mutex_lock(&ggtt->vm.mutex);
-	for (i = 0; i < slots; i++) {
+	for (i = done; i < slots; i++) {
 		err = i915_gem_gtt_insert(&ggtt->vm, NULL, &gXgFlipNode[i], size, I915_GTT_PAGE_SIZE,
 		    I915_COLOR_UNEVICTABLE, 0x80000000ULL, 0x100000000ULL, PIN_NOEVICT);
 		if (err)

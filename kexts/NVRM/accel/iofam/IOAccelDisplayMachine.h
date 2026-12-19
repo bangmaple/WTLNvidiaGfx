@@ -26,7 +26,7 @@ public:
     virtual void _RESERVEDIOAccelDisplayMachine5();
     virtual void framebuffer_will_power_off(unsigned int);
     virtual void framebuffer_did_power_on(unsigned int);
-    virtual void display_mode_will_change(unsigned int);
+    virtual bool display_mode_will_change(unsigned int);
     virtual void display_mode_did_change(unsigned int);
     virtual void found_framebuffer(IOFramebuffer *);
 

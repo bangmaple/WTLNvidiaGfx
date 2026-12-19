@@ -189,8 +189,38 @@ xg_irqoff_mark(int what, const void *pc)
 	if (c < XG_IRQOFF_CPUS) {
 		xg_irqoff[c].pc = (uintptr_t)pc;
 		xg_irqoff[c].what = what;
+		xg_irqoff[c].td = curthread;
+		xg_irqoff[c].lock = NULL;
 		xg_irqoff[c].t0 = mach_absolute_time();
 	}
+}
+
+/* §37.15: an MMIO read in flight on this CPU (the overlay's linux/io.h wraps readl/readq in these) */
+void
+xg_mmio_begin_who(const volatile void *addr, int who)
+{
+	int c = cpu_number();
+
+	if (c < XG_IRQOFF_CPUS) {
+		xg_irqoff[c].mmio_addr = (uintptr_t)addr;
+		xg_irqoff[c].mmio_who = who;
+		xg_irqoff[c].mmio_t0 = mach_absolute_time();
+	}
+}
+
+void
+xg_mmio_begin(const volatile void *addr)
+{
+	xg_mmio_begin_who(addr, 1);
+}
+
+void
+xg_mmio_end(void)
+{
+	int c = cpu_number();
+
+	if (c < XG_IRQOFF_CPUS)
+		xg_irqoff[c].mmio_t0 = 0;
 }
 
 void
@@ -210,6 +240,24 @@ spinlock_enter(void)
 	if (td->td_md.md_spinlock_count++ == 0) {
 		td->td_md.md_saved_flags = ml_set_interrupts_enabled(0);
 		xg_irqoff_mark(1, __builtin_return_address(0));
+		{	/* §37.15: who took it -- the return addresses out of the three frames above this one, walked only while
+			 * each frame pointer is aligned, further up and on the same 4 KiB stack page as this frame (that page is
+			 * mapped; a chain that leaves it, or a thread's first frame, ends the walk -- zeros in the report) */
+			int c = cpu_number();
+			if (c < XG_IRQOFF_CPUS) {
+				uintptr_t *fp = (uintptr_t *)__builtin_frame_address(0);
+				const uintptr_t pg = (uintptr_t)fp & ~(uintptr_t)4095;
+				for (int i = 0; i < 3; i++) {
+					uintptr_t *up = fp ? (uintptr_t *)fp[0] : NULL;
+					if (!up || ((uintptr_t)up & 7) || up <= fp || (uintptr_t)(up + 2) > pg + 4096) {
+						for (int k = i; k < 3; k++) xg_irqoff[c].caller[k] = 0;
+						break;
+					}
+					xg_irqoff[c].caller[i] = up[1];	/* the return address out of that frame's function */
+					fp = up;
+				}
+			}
+		}
 	}
 	critical_enter_KBI();
 }

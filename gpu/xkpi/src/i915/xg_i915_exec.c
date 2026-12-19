@@ -20,6 +20,12 @@
 #include "i915_gem_gtt.h"
 
 #include "xg_i915.h"
+#include "gt/intel_rps.h"
+#include "gt/intel_timeline.h"
+#include "i915_active.h"
+#include <linux/dma-fence.h>
+#include <linux/slab.h>
+#include "gt/uc/intel_guc_slpc.h"
 
 static struct drm_i915_private *
 xg_i915_find(struct pci_dev **pdevp)
@@ -33,6 +39,17 @@ xg_i915_find(struct pci_dev **pdevp)
 		}
 	return (NULL);
 }
+
+struct drm_i915_private *
+xg_i915_dev(void)
+{
+	struct pci_dev *pdev = NULL;
+
+	return (xg_i915_find(&pdev));
+}
+
+extern int xg_media_gt_error;			/* intel_gt.c, XeGfx M1 fallback */
+extern unsigned int xg_media_guc_load_status;	/* intel_guc_fw.c, XeGfx M1 */
 
 int
 xg_i915_state(struct xg_i915_state *st)
@@ -60,6 +77,19 @@ xg_i915_state(struct xg_i915_state *st)
 	st->guc_submission = intel_uc_uses_guc_submission(&gt->uc);
 	v = &gt->uc.guc.fw.file_selected.ver;
 	st->guc_ver = v->major << 16 | (v->minor & 0xff) << 8 | (v->patch & 0xff);
+	/* XeGfx M1: the standalone media GT, when xegfx.media_gt brought it up */
+	st->media_guc_status = st->media_huc_status = st->media_gsc_status = -1;
+	st->media_guc_submission = st->media_huc_auth = -1;
+	if ((gt = i915->media_gt) != NULL) {
+		st->media_guc_status = __intel_uc_fw_status(&gt->uc.guc.fw);
+		st->media_huc_status = __intel_uc_fw_status(&gt->uc.huc.fw);
+		st->media_gsc_status = __intel_uc_fw_status(&gt->uc.gsc.fw);
+		st->media_guc_submission = intel_uc_uses_guc_submission(&gt->uc);
+		st->media_huc_auth = (intel_huc_is_authenticated(&gt->uc.huc, INTEL_HUC_AUTH_BY_GUC) ? 1 : 0) |
+		    (intel_huc_is_authenticated(&gt->uc.huc, INTEL_HUC_AUTH_BY_GSC) ? 2 : 0);
+	}
+	st->media_gt_error = xg_media_gt_error;
+	st->media_guc_load_status = xg_media_guc_load_status;
 	for_each_uabi_engine(engine, i915)
 		st->engines++;
 	if (i915->drm.render != NULL)
@@ -192,4 +222,184 @@ xg_i915_reserve_bootfb(unsigned long long offset, unsigned long long size)
 	err = i915_gem_gtt_reserve(&ggtt->vm, NULL, &node, size, offset, I915_COLOR_UNEVICTABLE, PIN_NOEVICT);
 	mutex_unlock(&ggtt->vm.mutex);
 	return (err);
+}
+
+/*
+ * Idle probe for the deferred display flip (K9): has everything the GPU was asked to do finished?  The
+ * accelerator's flip worker calls this through "xgFlipQuery" every millisecond before it points the plane at
+ * a frame, so a frame is only scanned out once the requests that wrote it are complete.  Thread context only,
+ * does not sleep: intel_engine_is_idle just looks at the request queues and the engine's PM state.
+ */
+int
+xg_i915_idle(void)
+{
+	struct pci_dev *pdev = NULL;
+	struct drm_i915_private *i915 = xg_i915_find(&pdev);
+	struct intel_gt *gt;
+	struct intel_engine_cs *engine;
+	int id;
+
+	if (!i915)
+		return (-ENODEV);
+	gt = to_gt(i915);
+	for (id = 0; id < I915_NUM_ENGINES; id++) {
+		engine = gt->engine[id];
+		if (engine && !intel_engine_is_idle(engine))
+			return (0);
+	}
+	return (1);
+}
+
+/*
+ * GPU clock (native-display docs/32-FRAME-RATE.md §32.13): Dock and Genie animations run 20-50 fps with the flip worker
+ * waiting 8-67 ms for each composite, while the same desktop does 100+ fps once the animation is over.  Linux boosts the
+ * clock when a client waits for its work; WindowServer no longer waits (E1) and the flip worker only polls, so these
+ * report the clock and let it be pinned up from the minimum.  Thread context.
+ */
+int
+xg_i915_gt_text(char *out, int max)
+{
+	struct pci_dev *pdev = NULL;
+	struct drm_i915_private *i915 = xg_i915_find(&pdev);
+	struct intel_rps *rps;
+
+	if (!i915)
+		return (-ENODEV);
+	rps = &to_gt(i915)->rps;
+	/* no throttle reasons: intel_rps_read_throttle_reason is one of this port's panicking stubs (xg_stubs.c) */
+	return (snprintf(out, max, "slpc %d act %u req %u min %u max %u rp0 %u rp1 %u rpn %u boost %u MHz",
+	    intel_uc_uses_guc_slpc(&to_gt(i915)->uc) ? 1 : 0, intel_rps_read_actual_frequency(rps),
+	    intel_rps_get_requested_frequency(rps), intel_rps_get_min_frequency(rps), intel_rps_get_max_frequency(rps),
+	    intel_rps_get_rp0_frequency(rps), intel_rps_get_rp1_frequency(rps), intel_rps_get_rpn_frequency(rps),
+	    intel_rps_get_boost_frequency(rps)));
+}
+
+/* actual GPU clock in MHz (0 while the GT sleeps: nothing is woken to read it) */
+int
+xg_i915_gt_act_mhz(void)
+{
+	struct pci_dev *pdev = NULL;
+	struct drm_i915_private *i915 = xg_i915_find(&pdev);
+
+	return (i915 ? (int)intel_rps_read_actual_frequency(&to_gt(i915)->rps) : -ENODEV);
+}
+
+int
+xg_i915_gt_min_mhz(int set_mhz)
+{
+	struct pci_dev *pdev = NULL;
+	struct drm_i915_private *i915 = xg_i915_find(&pdev);
+	struct intel_rps *rps;
+	int err;
+
+	if (!i915)
+		return (-ENODEV);
+	rps = &to_gt(i915)->rps;
+	if (set_mhz > 0) {
+		err = intel_rps_set_min_frequency(rps, (u32)set_mhz);
+		pr_info("XEGFX: GT min frequency -> %d MHz: %d (now min %u max %u)\n", set_mhz, err,
+		    intel_rps_get_min_frequency(rps), intel_rps_get_max_frequency(rps));
+		if (err)
+			return (err);
+	}
+	return ((int)intel_rps_get_min_frequency(rps));
+}
+
+/* the highest clock the minimum can be set to (the max soft limit), MHz */
+int
+xg_i915_gt_max_mhz(void)
+{
+	struct pci_dev *pdev = NULL;
+	struct drm_i915_private *i915 = xg_i915_find(&pdev);
+
+	return (i915 ? (int)intel_rps_get_max_frequency(&to_gt(i915)->rps) : -ENODEV);
+}
+
+/*
+ * Per-frame flip ordering (native-display docs/32-FRAME-RATE.md §32.14).  "Every engine idle" (xg_i915_idle) waits for
+ * everybody's work, including work queued after the frame, and a GPU that never goes idle (a video, a game) only ends at
+ * the accelerator's timeout, which then shows the frame unfinished.  Instead the accelerator takes a snapshot when the
+ * compositor's transaction arrives -- the last request of every active timeline, i.e. everything submitted so far, the
+ * composite included (the XeMTL plugin reports "scheduled" only after its execbuffer) -- and the flip worker waits for
+ * exactly those fences.  Waiting through dma_fence_wait_timeout also gives the GPU i915's waitboost.
+ */
+#define XG_FLIP_SNAP_MAX 64
+struct xg_flip_snap {
+	unsigned int		 n;
+	int			 overflow;
+	struct dma_fence	*f[XG_FLIP_SNAP_MAX];
+};
+
+/* thread context, does not sleep: a spinlock and RCU fence references.  NULL with no i915 or no memory */
+void *
+xg_i915_flip_snapshot(void)
+{
+	struct pci_dev *pdev = NULL;
+	struct drm_i915_private *i915 = xg_i915_find(&pdev);
+	struct intel_gt_timelines *timelines;
+	struct intel_timeline *tl;
+	struct xg_flip_snap *snap;
+	struct dma_fence *extra = NULL;
+
+	if (!i915)
+		return (NULL);
+	snap = kzalloc(sizeof(*snap), GFP_NOWAIT);
+	if (snap == NULL)
+		return (NULL);
+	timelines = &to_gt(i915)->timelines;
+	spin_lock(&timelines->lock);
+	list_for_each_entry(tl, &timelines->active_list, link) {
+		struct dma_fence *f = i915_active_fence_get(&tl->last_request);
+
+		if (f == NULL)
+			continue;
+		if (snap->n == XG_FLIP_SNAP_MAX) {
+			snap->overflow = 1;
+			extra = f;	/* a put can free the request: not under the timelines lock */
+			break;
+		}
+		snap->f[snap->n++] = f;
+	}
+	spin_unlock(&timelines->lock);
+	if (extra != NULL)
+		dma_fence_put(extra);
+	return (snap);
+}
+
+/* 1 every fence of the snapshot signalled, 0 timeout, -1 the snapshot overflowed (wait for idle instead).  Sleeps */
+int
+xg_i915_flip_snap_wait(void *s, unsigned int timeout_ms, unsigned int *fences)
+{
+	struct xg_flip_snap *snap = s;
+	long left = msecs_to_jiffies(timeout_ms ? timeout_ms : 1);
+	unsigned int i;
+
+	if (snap == NULL)
+		return (-1);
+	if (fences != NULL)
+		*fences = snap->n;
+	for (i = 0; i < snap->n; i++) {
+		long r;
+
+		if (dma_fence_is_signaled(snap->f[i]))
+			continue;
+		r = dma_fence_wait_timeout(snap->f[i], false, left);
+		if (r <= 0)
+			return (0);
+		left = r;
+	}
+	return (snap->overflow ? -1 : 1);
+}
+
+void
+xg_i915_flip_snap_free(void *s)
+{
+	struct xg_flip_snap *snap = s;
+	unsigned int i;
+
+	if (snap == NULL)
+		return;
+	for (i = 0; i < snap->n; i++)
+		dma_fence_put(snap->f[i]);
+	kfree(snap);
 }

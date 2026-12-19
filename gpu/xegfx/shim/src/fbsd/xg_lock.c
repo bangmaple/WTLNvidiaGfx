@@ -260,11 +260,18 @@ __mtx_lock_spin_flags(volatile uintptr_t *c, int opts, const char *file, int lin
 		return;
 	}
 	struct xg_spin s = { 0, 0, 0 };
+	const int cpu = cpu_number();
+	if (cpu < XG_IRQOFF_CPUS) {	/* §37.15: the watchdog names the lock and its owner */
+		xg_irqoff[cpu].owner = *c & ~MTX_FLAGMASK;
+		xg_irqoff[cpu].lock = m->lock_object.lo_name ? m->lock_object.lo_name : "?";
+	}
 	while (!atomic_cmpset_acq_ptr(c, MTX_UNOWNED, tid))
 		while (*c != MTX_UNOWNED) {
 			cpu_spinwait();
 			xg_spin_note(&s, "spin mtx", m->lock_object.lo_name, file, line, *c & ~MTX_FLAGMASK);
 		}
+	if (cpu < XG_IRQOFF_CPUS)
+		xg_irqoff[cpu].lock = NULL;
 }
 
 int

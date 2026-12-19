@@ -193,9 +193,21 @@ xg_fd_restore_wait(const xg_fd_wait_save *sv)
 		*sv->dl = sv->dl_v;
 }
 
+extern "C" int xg_pm_enter(int block);
+extern "C" void xg_pm_exit(void);
+/* system sleep gate (xg_pm.cpp): GPU entries wait while the device is suspended */
+struct XgPmHold {
+	int ok;
+	XgPmHold() : ok(xg_pm_enter(1)) {}
+	~XgPmHold() { if (ok) xg_pm_exit(); }
+};
+
 static int
 xg_fd_d_open(dev_t dev, int flags, int devtype, struct proc *p)
 {
+	XgPmHold pm_hold;
+	if (!pm_hold.ok)
+		return (EAGAIN);
 	int inst = xg_fd_inst_of(dev);
 
 	if (inst < 0)
@@ -206,6 +218,9 @@ xg_fd_d_open(dev_t dev, int flags, int devtype, struct proc *p)
 static int
 xg_fd_d_close(dev_t dev, int flags, int devtype, struct proc *p)
 {
+	XgPmHold pm_hold;
+	if (!pm_hold.ok)
+		return (EAGAIN);
 	int inst = xg_fd_inst_of(dev);
 
 	if (inst < 0)
@@ -222,6 +237,9 @@ xg_fd_d_close(dev_t dev, int flags, int devtype, struct proc *p)
 static int
 xg_fd_d_rw(dev_t dev, struct uio *uio, int ioflag, int write)
 {
+	XgPmHold pm_hold;
+	if (!pm_hold.ok)
+		return (EAGAIN);
 	int inst = xg_fd_inst_of(dev), error;
 	unsigned long done = 0;
 	long long off;
@@ -257,6 +275,9 @@ xg_fd_d_write(dev_t dev, struct uio *uio, int ioflag)
 static int
 xg_fd_d_ioctl(dev_t dev, u_long cmd, caddr_t data, int fflag, struct proc *p)
 {
+	XgPmHold pm_hold;
+	if (!pm_hold.ok)
+		return (EAGAIN);
 	int inst = xg_fd_inst_of(dev), error;
 	xg_fd_wait_save sv;
 
@@ -266,6 +287,47 @@ xg_fd_d_ioctl(dev_t dev, u_long cmd, caddr_t data, int fflag, struct proc *p)
 	error = xg_fd_ioctl_note(inst, cmd, xg_fd_ioctl_errno(xg_fd_dev_ioctl(inst, cmd, data, fflag)));
 	xg_fd_restore_wait(&sv);
 	return (error);
+}
+
+/* §32.10: the whole execbuffer (nr 0x69) as this entry sees it -- drm dispatch included (i915_gem_execbuffer.c) */
+extern "C" void xg_eb_outer(unsigned long long ns);
+
+/* Open a renderD clone instance on behalf of a sandboxed process via IOKit 'XGDR' without devfs access. */
+extern "C" int
+xg_fd_remote_open(int *minor_out)
+{
+	int slot = xg_fd_find_render_slot();
+	int inst, error;
+
+	if (slot < 0)
+		return (ENOENT);
+	inst = xg_fd_inst_alloc(slot);
+	if (inst < 0)
+		return (ENFILE);
+	error = xg_fd_errno(xg_fd_dev_open(inst, FREAD | FWRITE));
+	if (error != 0)
+		return (error);	/* xg_fd_dev_open already released inst on failure */
+	if (minor_out != NULL)
+		*minor_out = XG_FD_INST_MINOR(inst, slot);
+	return (0);
+}
+
+/* Close an instance opened by xg_fd_remote_open (from explicit close or IOUserClient::clientClose). */
+extern "C" int
+xg_fd_remote_close(int minor, int owner_pid)
+{
+	int inst = xg_fd_inst_of(xg_fd_makedev(0, minor));
+
+	if (inst < 0)
+		return (EBADF);
+	if (owner_pid > 0 && xg_fd_inst_owner(inst) != owner_pid)
+		return (EBADF);
+	IOLockLock(xg_fd_sel_lock);
+	if (xg_fd_sels[inst].recorded)
+		selthreadclear((struct selinfo *)xg_fd_sels[inst].si);
+	bzero(&xg_fd_sels[inst], sizeof(xg_fd_sels[inst]));
+	IOLockUnlock(xg_fd_sel_lock);
+	return (xg_fd_errno(xg_fd_dev_close(inst)));	/* xg_fd_dev_close releases inst and cdev ref */
 }
 
 /* what d_ioctl would get, with the copies ioctl(2) makes around it; only the opener may use an instance */
@@ -292,9 +354,16 @@ xg_fd_remote_ioctl(int minor, unsigned long cmd, unsigned long long uarg)
 	if (error == 0) {
 		xg_fd_wait_save sv;
 
+		const uint64_t t0 = mach_absolute_time();
+		uint64_t ns;
+
 		xg_fd_rebase_wait(cmd, buf, &sv);
 		error = xg_fd_ioctl_note(inst, cmd, xg_fd_ioctl_errno(xg_fd_dev_ioctl(inst, cmd, buf, 0)));
 		xg_fd_restore_wait(&sv);
+		if ((cmd & 0xff) == 0x69) {
+			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+			xg_eb_outer(ns);
+		}
 	}
 	if (error == 0 && (cmd & IOC_OUT) && len != 0)
 		error = copyout(buf, (user_addr_t)uarg, len);
@@ -410,6 +479,16 @@ extern "C" int
 xg_fd_xnu_issuser(void)
 {
 	return (kauth_cred_issuser(kauth_cred_get()));
+}
+
+/* the caller is WindowServer (it runs as _windowserver, not root) */
+extern "C" int
+xg_fd_xnu_is_compositor(void)
+{
+	char nm[32] = { 0 };
+
+	proc_selfname(nm, sizeof(nm));
+	return (strcmp(nm, "WindowServer") == 0);
 }
 
 extern "C" void

@@ -35,8 +35,8 @@
 			<key>IOPropertyMatch</key><dict><key>nmxgpu-claimed</key><true/></dict>
 			<key>IOMatchCategory</key><string>IOAccelerator</string>
 			<key>IOProbeScore</key><integer>100</integer>
-			<key>MetalPluginName</key><string>../../../Library/GPUBundles/NVMTLDriver</string>
-			<key>MetalPluginClassName</key><string>NVMTLDevice</string>
+			<key>MetalPluginName</key><string>../../../Library/GPUBundles/XeMTLDriver</string>
+			<key>MetalPluginClassName</key><string>XeMTLDevice</string>
 		</dict>
 	</dict>
 </dict>

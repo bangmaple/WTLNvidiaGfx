@@ -1367,7 +1367,12 @@ xg_misc_module_unload_all(void)
 
 /* ---- firmware(9): images from the kext's Contents/Resources, cached until the last firmware_put ---- */
 
-#define	XG_FW_TIMEOUT_MS	30000
+/*
+ * A daemon that answers at all answers in milliseconds.  At boot it never does (N-228), and xg_fw_lock is held
+ * across the wait: K1's DMC request (three name variants, an image that is not embedded) held the GuC load behind
+ * it for 3 x 30 s and stage 4 ran out of its budget.  A missing image now costs 3 x 2 s.
+ */
+#define	XG_FW_TIMEOUT_MS	2000
 
 struct xg_fw {
 	struct firmware		fw;		/* first, so a firmware pointer is an xg_fw pointer */
@@ -1398,14 +1403,28 @@ firmware_get_flags(const char *imagename, uint32_t flags)
 			sx_xunlock(&xg_fw_lock);
 			return (&f->fw);
 		}
-	/* the lock is held across the request so two callers never fetch the same image twice */
+	/*
+	 * XeGfx M1 (hp-gt1fix2): not held across the request any more. An image that is not embedded (the DMC, three
+	 * name variants) waits XG_FW_TIMEOUT_MS for a daemon that never answers at boot, and every embedded image asked
+	 * for meanwhile (GuC/HuC/GSC of GT0 and GT1) queued behind it: the 2026-12-15 02:58 armed boot spent 4 s extra
+	 * there, stage 4 took 7.5 s and WindowServer opened the framebuffer before the accelerator had registered its
+	 * display pipe (black desktop). Two callers may now fetch the same image at once; the loser frees its copy.
+	 */
+	sx_xunlock(&xg_fw_lock);
 	error = xg_misc_fw_request(imagename, &data, &len, XG_FW_TIMEOUT_MS);
 	if (error) {
-		sx_xunlock(&xg_fw_lock);
 		/* LinuxKPI always asks with NOWARN, which hid N-228's failure; one line per name is cheap */
 		printf("xegfx: could not load firmware image %s, error %d\n", imagename, error);
 		return (NULL);
 	}
+	sx_xlock(&xg_fw_lock);
+	LIST_FOREACH(f, &xg_fws, link)
+		if (strcmp(f->fw.name, imagename) == 0) {
+			f->refs++;
+			sx_xunlock(&xg_fw_lock);
+			IOFree(data, len);
+			return (&f->fw);
+		}
 	f = malloc(sizeof(*f) + strlen(imagename) + 1, M_XGMISC, M_WAITOK | M_ZERO);
 	name = (char *)(f + 1);
 	strcpy(name, imagename);

@@ -26,6 +26,7 @@ extern "C" {
 #define XG_FD_BASE		0x40000000
 
 /* FreeBSD side, called from the XNU cdevsw and the devfs clone function */
+int	xg_fd_find_render_slot(void);
 int	xg_fd_inst_alloc(int slot);
 /* "free F lookup L opening O open P max M; lock held by T at FUNC for N ms" for debug.xegfx_fd */
 void	xg_fd_diag(char *buf, unsigned long len);
@@ -44,6 +45,8 @@ int	xg_fd_inst_owner(int inst);
  * nodes (WindowServer); the XeGfxAccel user client calls it. Returns an XNU errno.
  */
 int	xg_fd_remote_ioctl(int minor, unsigned long cmd, unsigned long long uarg);
+int	xg_fd_remote_open(int *minor_out);
+int	xg_fd_remote_close(int minor, int owner_pid);
 
 /* XNU side, called from xg_fd.c */
 int	xg_fd_xnu_node_create(int slot, unsigned int uid, unsigned int gid, int mode, const char *name,
@@ -52,6 +55,7 @@ void	xg_fd_xnu_node_remove(void *handle);
 unsigned int xg_fd_xnu_udev(int slot);
 int	xg_fd_xnu_pid(void);
 int	xg_fd_xnu_issuser(void);
+int	xg_fd_xnu_is_compositor(void);
 void	xg_fd_xnu_selwakeup_all(void);
 void	xg_fd_xnu_fini(void);
 

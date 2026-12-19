@@ -3,7 +3,7 @@
 # breaks: missing headers first, then the most common first errors. The scoreboard is the X1 progress measure.
 import argparse, collections, concurrent.futures as cf, glob, json, os, re, shlex, subprocess, sys
 
-SRC = os.path.expanduser("~/src/xe-src")
+SRC = os.path.abspath(os.path.expanduser(os.environ.get("XEGFX_SRC", "~/src/xe-src")))
 KMOD = os.path.join(SRC, "drm-kmod")
 LKPI = os.path.join(SRC, "freebsd/sys/compat/linuxkpi")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

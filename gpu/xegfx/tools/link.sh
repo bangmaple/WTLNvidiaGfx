@@ -3,6 +3,7 @@
 # linkcheck on it.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+KCABI=${XEGFX_KCABI:-$HOME/src/kcabi}
 SDK=${SDKROOT:-/Library/Developer/CommandLineTools/SDKs/MacOSX15.5.sdk}
 K="$SDK/System/Library/Frameworks/Kernel.framework/Headers"
 O="$ROOT/out/link"; rm -rf "$O"; mkdir -p "$O"
@@ -18,7 +19,7 @@ for cpp in "$ROOT"/shim/src/xnu/*.cpp; do
 done
 # firmware linked into the binary, so no daemon round trip is needed (empty table without linux-firmware)
 FW=${XEGFX_FW:-$HOME/src/xe-src/linux-firmware}
-FWS="mtl_guc_70.bin"
+FWS="mtl_guc_70.bin mtl_huc_gsc.bin mtl_gsc_1.bin ${XEGFX_FW_EXTRA:-}"  # XeGfx M1 (Fromnowon 0030): HuC/GSC for GT1; XEGFX_FW_EXTRA=mtl_dmc.bin (HP DC states)
 { printf '.section __DATA,__const\n.p2align 3\n.globl _xg_fw_embedded\n_xg_fw_embedded:\n'
   i=0; for f in $FWS; do [ -f "$FW/$f" ] || continue
     printf '.quad n%d, d%d, e%d - d%d\n' $i $i $i $i; i=$((i+1)); done
@@ -38,10 +39,11 @@ cp "$ROOT/kext/Info.plist" "$B/Info.plist"
 if [ -f "$FW/mtl_guc_70.bin" ]; then
   mkdir -p "$B/Resources"
   cp "$FW/mtl_guc_70.bin" "$FW/LICENSE.i915" "$B/Resources/"
+  for f in mtl_huc_gsc.bin mtl_gsc_1.bin ${XEGFX_FW_EXTRA:-}; do [ -f "$FW/$f" ] && cp "$FW/$f" "$B/Resources/"; done  # XeGfx M1
 fi
 codesign -s - -f "$ROOT/out/XeGfx.kext" >/dev/null 2>&1 || true
 echo "XeGfx.kext $(stat -f %z "$B/MacOS/XeGfx") B"
-python3 ~/src/kcabi/linkcheck.py "$ROOT/out/XeGfx.kext" | tail -25
+python3 "$KCABI/linkcheck.py" "$ROOT/out/XeGfx.kext" | tail -25
 # every undefined symbol must resolve from a declared, public KPI library (kmutil enforces this when it builds a
 # collection; linkcheck only knows what the kernel exports)
 python3 "$ROOT/tools/kpi_check.py" "$ROOT/out/XeGfx.kext" || exit 1
@@ -50,7 +52,7 @@ python3 "$ROOT/tools/shadow_check.py" "$ROOT/out/XeGfx.kext" || exit 1
 # and against every other macOS build's collection we have (~/abi-src/<build>/kc, see kcabi)
 for kc in "$HOME"/abi-src/*/kc/BootKernelExtensions.kc; do
   [ -f "$kc" ] || continue
-  echo -n "$(basename "$(dirname "$(dirname "$kc")")"): "; python3 ~/src/kcabi/linkcheck.py "$ROOT/out/XeGfx.kext" --kc "$kc" | tail -1
+  echo -n "$(basename "$(dirname "$(dirname "$kc")")"): "; python3 "$KCABI/linkcheck.py" "$ROOT/out/XeGfx.kext" --kc "$kc" | tail -1
   python3 "$ROOT/tools/shadow_check.py" "$ROOT/out/XeGfx.kext" --kc "$kc" | tail -1 | grep -q "ok" || {
     python3 "$ROOT/tools/shadow_check.py" "$ROOT/out/XeGfx.kext" --kc "$kc"; exit 1; }
 done

@@ -87,13 +87,20 @@ static inline void nvk5_fill_link_port(struct NVAGDCLinkConfig *l, const uint32_
     nvk5_fill_link(l, t); l->port = port;
 }
 
+static int nvk5_colour_on = 1;   // debug.xegfx_agdc_k5_colour; boot-arg xegfxagdcnocolour starts it at 0
+static int nvk5_bgra_on = 1;     // debug.xegfx_agdc_k5_bgra; boot-arg xegfxagdcnobgra starts it at 0 (the old 0x80004 mask)
 static inline void nvk5_fill_planescaler(struct NVAGDCFBExtCap *c, const uint32_t *t)
 {
     uint32_t idx = c->fbIndex, type = c->type; nvk5_zero(c, sizeof *c); c->fbIndex = idx; c->type = type;
     c->count = 1;
     uint8_t *e = c->entry[0]; uint32_t w = t[NVK5_T_HVIS], h = t[NVK5_T_VVIS];
-    nvk5_put32(e, 0x000, 0x80004);
-    nvk5_put32(e, 0x004, 0);
+    // §37.13: e+0 is the plane's AGDC pixel-format mask.  IOPresentment (AGDCPixelFormatTypeToIOPresentment) moves AGDC
+    // bits 0 / 1 / 16 / 17 to its bits 32 / 33 / 48 / 49, and CoreDisplay's SupportsPixelFormat('BGRA') needs bit 32 or 48
+    // (IOPPixelFormatMaskForIOSurfacePixelFormat).  Without them CoreDisplay cannot fetch WindowServer's BGRA composite on
+    // the plane and copies it into a display surface with GPUPass every frame.  BGRA only (AGDC bits 0 and 16): the flip
+    // path scans out 32-bit RGB only.  e+4 = 1 as Apple's ICL answers.
+    nvk5_put32(e, 0x000, nvk5_bgra_on ? 0x10001u : 0x80004u);
+    nvk5_put32(e, 0x004, nvk5_bgra_on ? 1u : 0u);
     nvk5_put32(e, 0x01c, 1);
     nvk5_put32(e, 0x024, h); nvk5_put32(e, 0x028, w); nvk5_put32(e, 0x02c, h); nvk5_put32(e, 0x030, w);
     nvk5_put32(e, 0x034, 0x70007);
@@ -102,6 +109,30 @@ static inline void nvk5_fill_planescaler(struct NVAGDCFBExtCap *c, const uint32_
     nvk5_put32(e, 0x1ac, h); nvk5_put32(e, 0x1b0, w); nvk5_put32(e, 0x1b4, h); nvk5_put32(e, 0x1b8, w);
     nvk5_put32(e, 0x1bc, 0x70007);
     nvk5_put32(e, 0x1c0, 0);
+}
+
+// §37.12: the display pipe's colour stages, answered the way Apple's ICL framebuffer answers them for its built-in panel
+// (getDisplayPipeCapabilityExtended: type 1 = the CSC matrix range, types 2 and 4 = 1024-entry tables; one generic
+// entry each, without Intel's vendor-specific second entry).  Without these CoreDisplay finds "plane with no gamma"
+// and runs its GPUPass (a full-screen LUT pass) before every scanout.  Each entry is offset 0xc into the reply.
+static inline void nvk5_putf(uint8_t *e, unsigned off, uint32_t bits) { nvk5_put32(e, off, bits); }
+static inline int nvk5_fill_colour(struct NVAGDCFBExtCap *c)
+{
+    uint32_t idx = c->fbIndex, type = c->type; uint8_t *e = c->entry[0];
+    if (type != 1 && type != 2 && type != 4) return 0;
+    nvk5_zero(c, sizeof *c); c->fbIndex = idx; c->type = type; c->count = 1;
+    if (type == 1) {
+        nvk5_put32(e, 0x00, 5); nvk5_put32(e, 0x10, 8); nvk5_put32(e, 0x20, 0x30700);
+        nvk5_putf(e, 0x24, 0xbf800000u); nvk5_putf(e, 0x28, 0x3f800000u);            // -1.0 .. 1.0
+    } else {
+        nvk5_put32(e, 0x00, type == 2 ? 0x101001u : 0x100001u);
+        nvk5_put32(e, 0x04, type == 2 ? 3u : 2u);
+        nvk5_putf(e, 0x0c, type == 2 ? 0x41480000u : 0x40855555u);                   // 3 x / 1 x a 240 Hz frame, ms
+        nvk5_put32(e, 0x10, type == 2 ? 0x10u : 0x8u);
+        nvk5_putf(e, 0x20, 0); nvk5_putf(e, 0x24, 0x3f800000u);                      // 0.0 .. 1.0
+        nvk5_put32(e, 0x28, 0x400);                                                   // 1024 entries
+    }
+    return 1;
 }
 
 #define NVK5_R_UNSUPPORTED  0
@@ -125,7 +156,10 @@ static inline int nvk5_answer_heads(unsigned cmd, const void *in, unsigned long 
     }
     uint32_t idx = link ? (uint32_t)((struct NVAGDCLinkConfig *)out)->id : ((struct NVAGDCFBExtCap *)out)->fbIndex;
     *idxOut = (int32_t)idx;
-    if (!link && ((struct NVAGDCFBExtCap *)out)->type != NVK5_CAP_PLANESCALER) return NVK5_R_UNSUPPORTED;
+    if (!link && ((struct NVAGDCFBExtCap *)out)->type != NVK5_CAP_PLANESCALER) {
+        if (idx >= nh || !nvk5_colour_on) return NVK5_R_UNSUPPORTED;
+        return nvk5_fill_colour((struct NVAGDCFBExtCap *)out) ? NVK5_R_CAPS : NVK5_R_UNSUPPORTED;
+    }
     if (idx >= nh) { *why = link ? 0x11 : 0x21; return NVK5_R_BADARG; }
     const uint32_t *t = h[idx].t;
     int bad = t ? nvk5_timing_bad(t, h[idx].tBytes) : 0x31;

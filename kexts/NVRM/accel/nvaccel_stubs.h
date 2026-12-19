@@ -18,6 +18,9 @@ class NVResource : public IOAccelResource2 {
     OSDeclareDefaultStructors(NVResource)
     NM_TAHOE_FWD(NVResource)
 public:
+#ifdef NMX_XEGFX
+    bool init(IOGraphicsAccelerator2*, IOAccelShared2*, unsigned int) APPLE_KEXT_OVERRIDE;
+#endif
     unsigned int fPbLogged = 0;
     void rebuildPagingBuffer() APPLE_KEXT_OVERRIDE { if (fPbLogged < 4) { fPbLogged++; ALOG("NVResource::rebuildPagingBuffer -- nothing to rebuild until there are page tables (rung 5)"); } }
     uint64_t getLevelOffset(unsigned char a0, unsigned char a1, int* a2) APPLE_KEXT_OVERRIDE {
@@ -106,6 +109,9 @@ public:
     bool copyToBuffer(int a0, int a1, int a2, int a3, unsigned int a4, unsigned int a5, IOAccelEvent* a6, IOAccelResource2* a7, IOAccelSysMemory* a8, unsigned int a9, unsigned long long a10, unsigned int a11) APPLE_KEXT_OVERRIDE { ALOG("NVSurface::copyToBuffer"); return false; }
     void submitSwapCopy(IOAccelEvent* a0, IOAccelResource2* a1, IOAccelResource2* a2) APPLE_KEXT_OVERRIDE {
         (void)a0;
+#ifdef NMX_XEGFX
+        if (nvAccelXeSwapCopy(a2)) return;
+#endif
         nvAccelSwapProbe(a1, a2);
         IOAccelResource2 *src = nvAccelResHasContent(a2) ? a2
                               : nvAccelResHasContent(a1) ? a1 : nullptr;
@@ -143,6 +149,9 @@ class NVDisplayPipe : public IOAccelLegacyDisplayPipe {
     OSDeclareDefaultStructors(NVDisplayPipe)
     NM_TAHOE_FWD(NVDisplayPipe)
 public:
+#ifdef NMX_XEGFX
+    bool init(IOGraphicsAccelerator2*, IOAccelDisplayMachine*, IOFramebuffer*, unsigned int) APPLE_KEXT_OVERRIDE;
+#endif
     IOAccelMemory *initFramebufferResource(unsigned int index, IOAccelResource2 *res) APPLE_KEXT_OVERRIDE;
     IOReturn validateTransaction(IOAccelDisplayPipeTransaction2 *txn) APPLE_KEXT_OVERRIDE;
     IOReturn performTransaction(IOAccelDisplayPipeTransaction2 *txn) APPLE_KEXT_OVERRIDE;

@@ -74,6 +74,14 @@ static MALLOC_DEFINE(M_LKMTRR, "idr", "Linux MTRR compat");
 extern int pat_works;
 #endif
 
+/*
+ * XeGfx M1 (Fromnowon 0030): set by intel_gt.c when the media GT is brought up. i915 then relies on real
+ * write-combining maps (Wa_22016122933: memory shared with the media GT's GuC must not sit in the CPU cache).
+ * 0 keeps the old behaviour: the pages' own memory attribute, whatever prot asks for.
+ */
+int xg_vmap_honor_wc;
+extern void xg_vm_x_flush(void *va, unsigned long long len);	/* XeGfx M1 */
+
 void
 si_meminfo(struct sysinfo *si)
 {
@@ -466,17 +474,50 @@ vmap(struct page **pages, unsigned int count, unsigned long flags, int prot)
 	unsigned long long *pa;
 	unsigned int i;
 	void *off;
+	int ma;
+
+	if (count == 0)
+		return (NULL);
+	/*
+	 * as pmap_qenter did: the pages' own memory attribute, not prot. XeGfx M1 (hp-gt1fix2): xg_vmap_honor_wc no
+	 * longer changes anything here, so GT0 maps exactly as with the media GT gate off (19ce511a made every WC vmap
+	 * real WC while the gate was on; the 02:58 armed boot ended on a black desktop). Only the media GT's
+	 * Wa_22016122933 objects take xg_vmap_wc() (i915_gem_pages.c overlay).
+	 */
+	ma = pages[0]->md.pat_mode;
+	pa = malloc(count * sizeof(*pa), M_TEMP, M_WAITOK);
+	for (i = 0; i < count; i++)
+		pa[i] = VM_PAGE_TO_PHYS(pages[i]);
+	off = xg_vm_vmap_pa(pa, count, ma);
+	free(pa, M_TEMP);
+	if (off != NULL)
+		vmmap_add(off, ptoa(count));
+	return (off);
+}
+
+/*
+ * XeGfx M1 (hp-gt1fix2): a write-combining map that really bypasses the CPU cache, for objects the non-snooping media
+ * GT (GT1) reads (Wa_22016122933: GuC/CT/ADS, LRC, ring, page tables). The pages themselves become write-combining
+ * (flushed on the way) until vunmap() puts copyback back.
+ */
+void *
+xg_vmap_wc(struct page **pages, unsigned int count)
+{
+	unsigned long long *pa;
+	unsigned int i;
+	void *off;
 
 	if (count == 0)
 		return (NULL);
 	pa = malloc(count * sizeof(*pa), M_TEMP, M_WAITOK);
 	for (i = 0; i < count; i++)
 		pa[i] = VM_PAGE_TO_PHYS(pages[i]);
-	/* as pmap_qenter did: the pages' own memory attribute, not prot */
-	off = xg_vm_vmap_pa(pa, count, pages[0]->md.pat_mode);
+	off = xg_vm_vmap_pa_wc(pa, count);
 	free(pa, M_TEMP);
-	if (off != NULL)
+	if (off != NULL) {
+		xg_vm_x_flush(off, ptoa(count));	/* no-op once uncached; covers pages that kept WB */
 		vmmap_add(off, ptoa(count));
+	}
 	return (off);
 }
 

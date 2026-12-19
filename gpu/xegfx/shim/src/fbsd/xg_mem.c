@@ -40,6 +40,8 @@ static struct xg_nw_class xg_nw[XG_NW_CLASSES];
 static xg_call_t xg_nw_call;
 static volatile u_int xg_nw_state;	/* 0 cold, 1 starting, 2 up */
 static volatile u_int xg_nw_pending, xg_nw_misses;
+static volatile u_int xg_contig_fails;	/* contigmalloc (so kmalloc above a page) found no contiguous block */
+static volatile u_long xg_contig_fail_max;
 
 static size_t
 xg_nw_size(int c)
@@ -301,7 +303,8 @@ xg_mem_diag(char *buf, unsigned long len)
 	for (int c = 0; c < XG_NW_CLASSES && n > 0 && (unsigned long)n < len; c++)
 		n += snprintf(buf + n, len - n, " %zu:%d", xg_nw_size(c), xg_nw[c].count);
 	if (n > 0 && (unsigned long)n < len)
-		snprintf(buf + n, len - n, ", misses %u", xg_nw_misses);
+		snprintf(buf + n, len - n, ", misses %u; contig fails %u (largest %lu)", xg_nw_misses, xg_contig_fails,
+		    xg_contig_fail_max);
 }
 
 void
@@ -379,8 +382,15 @@ contigmalloc(unsigned long size, struct malloc_type *type, int flags, vm_paddr_t
 
 	size = round_page(size);
 	p = IOMallocContiguous(size, MAX(alignment, PAGE_SIZE), &pa);
-	if (p == NULL)
+	if (p == NULL) {
+		u_long max;
+
+		if (atomic_fetchadd_int(&xg_contig_fails, 1) < 8)
+			printf("xegfx: contigmalloc(%lu) found no contiguous block\n", size);
+		while ((max = xg_contig_fail_max) < size && !atomic_cmpset_long(&xg_contig_fail_max, max, size))
+			;
 		return (NULL);
+	}
 	if (pa < low || pa + size - 1 > high ||
 	    (boundary != 0 && (pa & ~(boundary - 1)) != ((pa + size - 1) & ~(boundary - 1)))) {
 		printf("xegfx: contigmalloc(%lu) got 0x%llx, outside [0x%lx, 0x%lx] or boundary 0x%lx\n",

@@ -33,8 +33,11 @@
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSSymbol.h>
 #include <IOKit/graphics/IODisplay.h>   /* B1: IODisplayParameterHandler, brightness keys */
+#include <IOKit/pwr_mgt/RootDomain.h>    /* B3: registerPrioritySleepWakeInterest */
 #include <kern/thread.h>                /* E3: kernel_thread_start            */
 #include <mach/thread_act.h>            /* E3: thread_terminate               */
+#include <IOKit/IOPlatformExpert.h>      /* fastboot: getConsoleInfo           */
+#include <IOKit/IOMemoryDescriptor.h>
 
 /* IOFramebuffer keeps a detailed timing's mode id in the first reserved word (as NVRMFB names it) */
 #ifndef detailedTimingModeID
@@ -145,9 +148,28 @@ xgNvramU32(const char *name, uint32_t *out)
 }
 
 /*
+ * PI1 gate: NVRAM xegfx-disp-panelinfo=1 (Apple GUID, like the other xegfx-disp-* gates).  Read once per boot,
+ * published as XeGfxPanelInfo on the framebuffer.  Absent or 0 = the previous behaviour.
+ */
+static int gXgPanelInfo = -1;
+
+static bool
+xgPanelInfoOn(IOService *fb)
+{
+    if (gXgPanelInfo < 0) {
+        uint32_t v = 0;
+        xgNvramU32("xegfx-disp-panelinfo", &v);
+        gXgPanelInfo = (v == 1) ? 1 : 0;
+        if (fb)
+            fb->setProperty("XeGfxPanelInfo", (unsigned long long)gXgPanelInfo, 32);
+    }
+    return gXgPanelInfo == 1;
+}
+
+/*
  * M3c S3: write a gate back to NVRAM.  This is the ONLY write path in the
  * kext, it is only reached from the S3 watchdog, and it touches nothing but
- * /options.  nvram(8) reads integers as 1..4 little-endian bytes; always
+ * /options.  (B2 also writes xegfx-disp-bllevel through it, gated.)  nvram(8) reads integers as 1..4 little-endian bytes; always
  * store the canonical 4-byte form so a later phase can trust the width.
  *
  * Clearing a gate is an explicit write of 0: removeProperty() on /options
@@ -513,6 +535,25 @@ XeGfxFramebuffer::getInformationForDisplayMode(IODisplayModeID mode,
             info->flags |= kDisplayModeSafeFlag | kDisplayModeNotPresetFlag;
         } else
             *info = fMeasuredModes[si].info;
+        /*
+         * PI1 (opt-in, NVRAM xegfx-disp-panelinfo=1): report the panel's real size and mark its raster native.
+         * Without it the measured modes carry a hard-coded 340x220 mm (a 16" panel) and no native/default flag,
+         * so IOGraphicsLib picks a default by the override's target-default-ppmm (the pillarboxed 1600x1200,
+         * 250x188 mm after its aspect fix-up) and About This Mac shows that mode: "12.3-inch (1600 x 1200)".
+         * Info-only: no timing, raster or scanout changes.
+         */
+        if (xgPanelInfoOn(this)) {
+            if (fConn.panelWidthMm >= 100 && fConn.panelWidthMm <= 1000 &&
+                fConn.panelHeightMm >= 50 && fConn.panelHeightMm <= 1000) {
+                info->imageWidth  = (UInt16)fConn.panelWidthMm;
+                info->imageHeight = (UInt16)fConn.panelHeightMm;
+            }
+            if (si < XEGFX_A1_DT_INDEX && !fMeasuredModes[si].scaled) {
+                info->flags |= kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeNativeFlag;
+                if (si == 0)
+                    info->flags |= kDisplayModeDefaultFlag;
+            }
+        }
         return kIOReturnSuccess;
     }
 
@@ -975,6 +1016,15 @@ XeGfxFramebuffer::s3Index(IODisplayModeID mode) const
     int d = dtIndex(mode);
     if (d >= 0)
         return XEGFX_A1_DT_INDEX + d;
+    /*
+     * X3q: IOGraphicsLib also installs the panel's own unscaled timing (from the EDID / IOFBDetailedTimings) under its
+     * arbitrary ID 0x80000000 + seed + array index, and after a connect change on the controller (the external display
+     * unplugged / replugged) WindowServer restores the panel to that ID (0x80003000, 0x80005000, 0x80007000: index 0).
+     * Refusing it took the panel offline (12-16 01:15:55).  It is the raster we already scan: answer as its base mode.
+     */
+    for (uint32_t i = 0; i < fNDtPlain; i++)
+        if (fDtPlainId[i] == mode)
+            return (int)fDtPlainBase[i];
     return -1;
 }
 
@@ -1247,7 +1297,7 @@ XeGfxFramebuffer::setDetailedTimings(OSArray *array)
      */
     if (fS3) {
         uint32_t offered = array ? array->getCount() : 0;
-        uint32_t kept = 0, bad = 0, dropped = 0, nDT = 0;
+        uint32_t kept = 0, bad = 0, dropped = 0, nDT = 0, nPlain = 0, logged = 0;
         OSArray *filtered = OSArray::withCapacity(1);
 
         for (uint32_t i = 0; i < offered; i++) {
@@ -1267,6 +1317,11 @@ XeGfxFramebuffer::setDetailedTimings(OSArray *array)
                 const char *why = "";
                 if (!timingMatchesAccepted(dt) || !scaledOk(dt, &why) || nDT >= XEGFX_A1_MAX_DT) {
                     dropped++;
+                    if (logged++ < 6)   /* X3q: which IDs WindowServer can no longer set */
+                        XLOG("S3: setDetailedTimings drop scaled 0x%x %ux%u on %ux%u: %s", (unsigned)dt->detailedTimingModeID,
+                             (unsigned)dt->horizontalScaled, (unsigned)dt->verticalScaled,
+                             (unsigned)dt->horizontalActive, (unsigned)dt->verticalActive,
+                             nDT >= XEGFX_A1_MAX_DT ? "table full" : !timingMatchesAccepted(dt) ? "base raster" : why);
                     continue;
                 }
                 int base = 0;
@@ -1291,6 +1346,15 @@ XeGfxFramebuffer::setDetailedTimings(OSArray *array)
             if (filtered && kept < 1 + (fK3 ? fK3Count : 0))
                 filtered->setObject(entry);
             kept++;
+            if (nPlain < XEGFX_A1_MAX_PLAIN && (dt->detailedTimingModeID & 0x80000000u)) {
+                int pbase = 0;
+                for (uint32_t k = 0; fK3 && k < fK3Count; k++)
+                    if (xgDtMatchesBase(fMeasuredModes[2 + k].dt, dt))
+                        pbase = (int)(2 + k);
+                fDtPlainId[nPlain] = (IODisplayModeID)dt->detailedTimingModeID;
+                fDtPlainBase[nPlain] = (uint8_t)pbase;
+                nPlain++;
+            }
         }
 
         if (filtered) {
@@ -1299,6 +1363,10 @@ XeGfxFramebuffer::setDetailedTimings(OSArray *array)
             filtered->release();
         }
         fNDT = fScalerOk ? nDT : 0;
+        fNDtPlain = nPlain;
+        if (nPlain)
+            XLOG("S3: X3q %u unscaled timing ID(s) answered as their base mode: 0x%x%s", nPlain,
+                 (unsigned)fDtPlainId[0], nPlain > 1 ? " ..." : "");
         setProperty("XeGfxScaledModes", (unsigned long long)fNDT, 32);
         for (uint32_t i = 0; fBootDeskPending && i < fNDT; i++)
             if (fDtBase[i] == fS3Cur && fDT[i].horizontalScaled == fDeskW && fDT[i].verticalScaled == fDeskH) {
@@ -2499,6 +2567,56 @@ XeGfxFramebuffer::m3dPresent(struct XeGfxPresent *req)
  * Present the current scanout to the accel and wait for it to accept.  The
  * first call also publishes XeGfxFbReady, which is the accel's gate.
  */
+/*
+ * fastboot (boot-arg xegfxfastboot bit 2, default off): the scanout is zeroed when the core allocates it, so the
+ * first present puts a black frame on the panel until IOFramebuffer::initFB draws the boot logo.  Copy the boot
+ * console (still boot.efi's GOP framebuffer: IOGraphics only moves the console after open()) into the scanout first.
+ * The core's bit 0 does the same for its placeholder, so the logo stays up across the whole takeover.
+ */
+static void
+xgFastbootCopyConsole(const struct XeGfxKmsScanoutInfo *s)
+{
+    int fb = 0;
+    if (!PE_parse_boot_argn("xegfxfastboot", &fb, sizeof fb) || !(fb & 4))
+        return;
+    PE_Video v;
+    bzero(&v, sizeof v);
+    IOPlatformExpert *pe = IOService::getPlatform();
+    if (!pe || pe->getConsoleInfo(&v) != kIOReturnSuccess || !v.v_baseAddr || v.v_display != 1 ||
+        (uint64_t)v.v_baseAddr >= (1ull << 46)) {
+        XLOG("fastboot: boot console is not the firmware's; scanout left as it is");
+        return;
+    }
+    if (!s->kva || v.v_width != s->width || v.v_height != s->height || v.v_depth != 32 || s->bpp != 32 ||
+        v.v_rowBytes < v.v_width * 4 || s->pitch < s->width * 4 || (uint64_t)s->pitch * s->height > s->length) {
+        XLOG("fastboot: boot console %lux%lu depth %lu does not fit the scanout %ux%u; not copied",
+             v.v_width, v.v_height, v.v_depth, s->width, s->height);
+        return;
+    }
+    const uint64_t t0 = mach_absolute_time();
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)v.v_baseAddr,
+                                                                     (IOByteCount)(v.v_rowBytes * v.v_height),
+                                                                     kIODirectionIn);
+    IOMemoryMap *map = md ? md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly |
+                                                    kIOMapWriteCombineCache) : nullptr;
+    if (!map) {
+        XLOG("fastboot: boot console map failed; not copied");
+        if (md) md->release();
+        return;
+    }
+    const uint8_t *src = (const uint8_t *)map->getVirtualAddress();
+    uint8_t *dst = (uint8_t *)s->kva;
+    for (uint32_t y = 0; y < s->height; y++)
+        memcpy(dst + (size_t)y * s->pitch, src + (size_t)y * v.v_rowBytes, (size_t)s->width * 4);
+    __sync_synchronize();    /* the scanout is WC; the fence drains it before the present */
+    map->release();
+    md->release();
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+    XLOG("fastboot: boot console %ux%u copied into the scanout in %llu us", s->width, s->height,
+         (unsigned long long)(ns / 1000));
+}
+
 bool
 XeGfxFramebuffer::m3dEnsurePresented()
 {
@@ -2520,6 +2638,8 @@ XeGfxFramebuffer::m3dEnsurePresented()
         return false;
     }
 
+    if (fFlipCount == 0)
+        xgFastbootCopyConsole(&fScanout[0]);   /* fastboot: once, before the first present */
     m3dPublishReady();
 
     struct XeGfxPresent req;
@@ -3109,6 +3229,35 @@ XeGfxFramebuffer::setAttributeForConnection(IOIndex connectIndex,
  */
 static const SInt32 kXeGfxMinBacklight = 5;   /* never 0: some panels switch the backlight off completely */
 
+/*
+ * B2 (gate NVRAM xegfx-disp-blsave=1; absent or 0 = B1 exactly as before): the brightness survives a restart and the
+ * display power path stops flashing 100 %.
+ * - CoreBrightness drives only "linear-brightness" (measured: after many changes IODisplayParameters still has
+ *   brightness=100 from the takeover, linear-brightness=the user's value).  That value is the user's brightness: it is
+ *   written to NVRAM xegfx-disp-bllevel (percent, 4 bytes LE) 2 s after the last change, only when it changed.
+ * - At the takeover publishBacklight() puts the panel at the saved level before AppleBacklightDisplay exists, so
+ *   loginwindow's CoreBrightness reads it as the current brightness instead of the firmware's 100 % (a Mac does the
+ *   same with AppleBacklight's NVRAM "backlight-level").
+ * - AppleBacklightDisplay::updatePowerParam() sends "brightness" 0 (off) / 1 (dim) / min(255, stale dictionary value)
+ *   (on), so every display-on, sleep entry and AC switch put the panel at 100 % until CoreBrightness re-sent its value
+ *   (log: "B1 backlight 100%" then the user level 80 ms later).  With the gate on, a "brightness" above 1 means "on at
+ *   the current brightness" and uses the user's level.
+ */
+/*
+ * B3 (sleep-blank-20261217; boot-arg xegfxslpblank=0 turns it off, default on): the panel goes dark at once when the
+ * display powers off or the system starts to sleep.  Before, "off" ("brightness" 0 from AppleBacklightDisplay) was
+ * clamped to B1's 5 % floor, and the backlight only went out when i915 suspended the display about 2-3 s after
+ * "PMRD: sleep reason Software Sleep".  Dark = the core's XG_KMS_BACKLIGHT_OFF (-3, core 5394b283+: PWM duty 0, the
+ * level and the enable bit kept; an older core treats -3 as a read).  Nothing is saved: B2's level and fUser stay.
+ * Dark ends at the next power-path "on" (brightness > 1) or at wake (i915's resume relights the panel itself).
+ * While dark, linear-brightness changes are remembered but not applied, so nothing relights the panel mid-sleep.
+ */
+static const SInt32 kXeGfxBacklightOff = -3;
+
+#define XEGFX_NVRAM_BLSAVE  "xegfx-disp-blsave"
+#define XEGFX_NVRAM_BLLEVEL "xegfx-disp-bllevel"
+static const uint32_t kXeGfxBlSaveDelayMs = 2000;
+
 class XeGfxBacklightHandler : public IODisplayParameterHandler {
     OSDeclareDefaultStructors(XeGfxBacklightHandler)
     XeGfxKmsBacklightFn fFn = nullptr;
@@ -3116,9 +3265,19 @@ class XeGfxBacklightHandler : public IODisplayParameterHandler {
     thread_call_t fApply = nullptr;
     volatile SInt32 fPending = -1;
     SInt32 fLevel = 100;
+    thread_call_t fSave = nullptr;      /* B2: non-null only with the gate on */
+    volatile SInt32 fUser = -1;         /* B2: the user's brightness (linear-brightness), 0..100 */
+    SInt32 fSaved = -1;                 /* B2: what NVRAM holds */
+    IONotifier *fSleepNotifier = nullptr;   /* B3: root domain sleep/wake (priority) interest */
+    bool fB3 = false;                   /* B3 gate */
+    volatile bool fDark = false;        /* B3: backlight forced dark */
     static void applyFire(thread_call_param_t me, thread_call_param_t);
+    static void saveFire(thread_call_param_t me, thread_call_param_t);
+    static IOReturn sleepWake(void *target, void *refCon, UInt32 messageType, IOService *provider,
+                              void *messageArgument, vm_size_t argSize);
+    void goDark(const char *why);
 public:
-    static XeGfxBacklightHandler *with(XeGfxKmsBacklightFn fn, void *ctx, uint32_t level);
+    static XeGfxBacklightHandler *with(XeGfxKmsBacklightFn fn, void *ctx, uint32_t level, int32_t saved);
     bool setDisplay(IODisplay *display) APPLE_KEXT_OVERRIDE;
     bool doIntegerSet(OSDictionary *params, const OSSymbol *paramName, UInt32 value) APPLE_KEXT_OVERRIDE;
     bool doDataSet(const OSSymbol *, OSData *) APPLE_KEXT_OVERRIDE { return false; }
@@ -3128,7 +3287,7 @@ public:
 OSDefineMetaClassAndStructors(XeGfxBacklightHandler, IODisplayParameterHandler)
 
 XeGfxBacklightHandler *
-XeGfxBacklightHandler::with(XeGfxKmsBacklightFn fn, void *ctx, uint32_t level)
+XeGfxBacklightHandler::with(XeGfxKmsBacklightFn fn, void *ctx, uint32_t level, int32_t saved)
 {
     XeGfxBacklightHandler *h = OSTypeAlloc(XeGfxBacklightHandler);
     if (!h || !h->init()) { OSSafeReleaseNULL(h); return nullptr; }
@@ -3137,16 +3296,37 @@ XeGfxBacklightHandler::with(XeGfxKmsBacklightFn fn, void *ctx, uint32_t level)
     h->fApply = thread_call_allocate(applyFire, h);
     h->fLevel = level <= 100 ? (SInt32)level : 100;
     if (!h->fApply) { h->release(); return nullptr; }
+    h->fB3 = xgBootArgEnabled("xegfxslpblank", true);
+    if (h->fB3) {
+        h->fSleepNotifier = registerPrioritySleepWakeInterest(sleepWake, h, nullptr);
+        XLOG("B3: backlight dark at display-off and sleep entry (xegfxslpblank=0 turns it off)%s",
+             h->fSleepNotifier ? "" : " -- sleep/wake interest failed, display-off only");
+    }
+    if (saved >= 0) {   /* B2 gate on: saved = the NVRAM level, 0 when there is none yet */
+        h->fSaved = saved;
+        h->fUser = h->fLevel;
+        h->fSave = thread_call_allocate(saveFire, h);
+        if (!h->fSave) XLOG("B2: save thread call allocation failed -- B2 off this boot");
+    }
     return h;
 }
 
 void
 XeGfxBacklightHandler::free()
 {
+    if (fSleepNotifier) {
+        fSleepNotifier->remove();
+        fSleepNotifier = nullptr;
+    }
     if (fApply) {
         thread_call_cancel(fApply);
         while (!thread_call_free(fApply)) { thread_call_cancel(fApply); IOSleep(1); }
         fApply = nullptr;
+    }
+    if (fSave) {
+        thread_call_cancel(fSave);
+        while (!thread_call_free(fSave)) { thread_call_cancel(fSave); IOSleep(1); }
+        fSave = nullptr;
     }
     IODisplayParameterHandler::free();
 }
@@ -3175,9 +3355,55 @@ bool
 XeGfxBacklightHandler::doIntegerSet(OSDictionary *, const OSSymbol *paramName, UInt32 value)
 {
     if (paramName != gIODisplayBrightnessKey && paramName != gIODisplayLinearBrightnessKey) return false;
-    fPending = value > 100 ? 100 : (SInt32)value;
+    SInt32 v = value > 100 ? 100 : (SInt32)value;
+    if (fB3) {
+        if (paramName == gIODisplayBrightnessKey)   /* power path: rare (display power, AC switch); logged to time sleeps */
+            XLOG("B3: power path brightness %u%s", (unsigned)value, fDark ? " (dark)" : "");
+        if (paramName == gIODisplayBrightnessKey && value == 0) {
+            goDark("display off");
+            return true;
+        }
+        if (fDark) {
+            if (paramName == gIODisplayLinearBrightnessKey) {
+                if (fSave) {
+                    uint64_t deadline;
+                    fUser = v;
+                    clock_interval_to_deadline(kXeGfxBlSaveDelayMs, kMillisecondScale, &deadline);
+                    thread_call_enter_delayed(fSave, deadline);
+                }
+                return true;                        /* remembered, not applied: the panel stays dark */
+            }
+            if (value <= 1) return true;            /* dim while dark: stay dark */
+            fDark = false;                          /* power path "on": light it again below */
+            XLOG("B3: display on -> backlight back");
+        }
+    }
+    if (fSave) {
+        if (paramName == gIODisplayLinearBrightnessKey) {
+            uint64_t deadline;
+            fUser = v;
+            clock_interval_to_deadline(kXeGfxBlSaveDelayMs, kMillisecondScale, &deadline);
+            thread_call_enter_delayed(fSave, deadline);   /* re-arming moves the deadline: one write per settle */
+        } else if (v > 1 && fUser >= 0) {
+            v = fUser;                                    /* power path "on": the user's level, not the stale 100 */
+        }
+    }
+    fPending = v;
     thread_call_enter(fApply);
     return true;
+}
+
+void
+XeGfxBacklightHandler::saveFire(thread_call_param_t p, thread_call_param_t)
+{
+    XeGfxBacklightHandler *me = (XeGfxBacklightHandler *)p;
+    SInt32 v = me->fUser;
+    if (v < kXeGfxMinBacklight) v = kXeGfxMinBacklight;
+    if (v > 100 || v == me->fSaved) return;
+    if (xgNvramSetU32(XEGFX_NVRAM_BLLEVEL, (uint32_t)v)) {
+        XLOG("B2: saved brightness %d%% to NVRAM %s (was %d%%)", (int)v, XEGFX_NVRAM_BLLEVEL, (int)me->fSaved);
+        me->fSaved = v;
+    }
 }
 
 void
@@ -3186,12 +3412,51 @@ XeGfxBacklightHandler::applyFire(thread_call_param_t p, thread_call_param_t)
     XeGfxBacklightHandler *me = (XeGfxBacklightHandler *)p;
     SInt32 v;
     do { v = me->fPending; } while (!OSCompareAndSwap((UInt32)v, (UInt32)-1, (volatile UInt32 *)&me->fPending));
+    if (v == kXeGfxBacklightOff) {   /* B3 */
+        uint32_t now = 0;
+        uint32_t rc = me->fFn(me->fCtx, kXeGfxBacklightOff, &now);
+        if (rc != XEGFX_OK) XLOG("B3: backlight dark failed (0x%x)", rc);
+        return;
+    }
     if (v < 0) return;
     int32_t percent = v < kXeGfxMinBacklight ? kXeGfxMinBacklight : v;
     uint32_t now = 0;
     uint32_t rc = me->fFn(me->fCtx, percent, &now);
     if (rc == XEGFX_OK) me->fLevel = v;
     else XLOG("B1: setting %d%% failed (0x%x)", (int)percent, rc);
+}
+
+/* B3: dark now (on the applier thread; fLevel, fUser and B2's NVRAM level are untouched) */
+void
+XeGfxBacklightHandler::goDark(const char *why)
+{
+    if (fDark) return;
+    fDark = true;
+    XLOG("B3: %s -> backlight dark", why);
+    fPending = kXeGfxBacklightOff;
+    thread_call_enter(fApply);
+}
+
+IOReturn
+XeGfxBacklightHandler::sleepWake(void *target, void *, UInt32 messageType, IOService *, void *, vm_size_t)
+{
+    XeGfxBacklightHandler *me = (XeGfxBacklightHandler *)target;
+    if (!me || !me->fB3) return kIOReturnSuccess;
+    switch (messageType) {
+    case kIOMessageSystemWillSleep:
+        me->goDark("system will sleep");
+        break;
+    case kIOMessageSystemWillPowerOn:
+    case kIOMessageSystemHasPoweredOn:
+        if (me->fDark) {    /* i915's resume relit the panel at its level; let macOS's next value through */
+            me->fDark = false;
+            XLOG("B3: wake -> dark cleared");
+        }
+        break;
+    default:
+        break;
+    }
+    return kIOReturnSuccess;
 }
 
 /* B1: before IOFramebuffer::start(), because IOFramebuffer::open looks for "backlight" (gIOFBHaveBacklight) */
@@ -3211,7 +3476,21 @@ XeGfxFramebuffer::publishBacklight()
         XLOG("B1: core has no panel backlight (0x%x) -- no brightness control", rc);
         return;
     }
-    fBacklight = XeGfxBacklightHandler::with(fn, fCtx, level);
+    /* B2: put the panel at the saved brightness before anything reads it (gate xegfx-disp-blsave=1) */
+    int32_t saved = -1;
+    uint32_t gate = 0, want = 0;
+    if (xgNvramU32(XEGFX_NVRAM_BLSAVE, &gate) && gate == 1) {
+        saved = 0;
+        if (xgNvramU32(XEGFX_NVRAM_BLLEVEL, &want) && want >= (uint32_t)kXeGfxMinBacklight && want <= 100) {
+            uint32_t now = 0, firmware = level;
+            rc = fn(fCtx, (int32_t)want, &now);
+            if (rc == XEGFX_OK) { level = want; saved = (int32_t)want; }
+            XLOG("B2: restored saved brightness %u%% (firmware left %u%%, rc 0x%x, panel reads %u%%)", want, firmware, rc, now);
+        } else {
+            XLOG("B2: no saved brightness yet (NVRAM %s), panel stays at %u%%", XEGFX_NVRAM_BLLEVEL, level);
+        }
+    }
+    fBacklight = XeGfxBacklightHandler::with(fn, fCtx, level, saved);
     if (!fBacklight) { XLOG("B1: backlight handler allocation failed"); return; }
     fBacklight->setName("backlight");
     if (!fBacklight->attach(this)) {
@@ -3999,7 +4278,7 @@ XeGfxFramebuffer::startS3(IOService *provider)
     XLOG("S3: IOFramebuffer::start END");
     fFbStarted = true;
     setProperty("XeGfxDisplayVersion",
-                fM3d ? "0.5-m3d" : "0.5-s3");
+                fM3d ? "0.5-m3d-pi1" : "0.5-s3-pi1");
 
     /*
      * Arm the watchdog even when the preflight failed: no aperture + open

@@ -551,7 +551,8 @@ protected:
      * largest desktop and fScanout[0].width/height/pitch describe the desktop on the plane now (fDeskW x fDeskH).
      * s3Index() returns XEGFX_A1_DT_INDEX + i for fDT[i].
      */
-#define XEGFX_A1_MAX_DT     64
+#define XEGFX_A1_MAX_DT     128	/* X3q: 64 dropped scaled desktops once a second display adds its sizes */
+#define XEGFX_A1_MAX_PLAIN  8	/* X3q: unscaled timings IOGraphicsLib installed (its 0x8000xxxx IDs) */
 #define XEGFX_A1_DT_INDEX   100
     bool      fScalerOk = false;
     /* B1: the panel's brightness, a "backlight" IODisplayParameterHandler over KAPI backlight (docs/03-PLAN §30.26) */
@@ -560,6 +561,9 @@ protected:
     uint32_t  fNDT = 0;
     IODetailedTimingInformationV2 fDT[XEGFX_A1_MAX_DT];
     uint8_t   fDtBase[XEGFX_A1_MAX_DT] = {};
+    IODisplayModeID fDtPlainId[XEGFX_A1_MAX_PLAIN] = {};
+    uint8_t   fDtPlainBase[XEGFX_A1_MAX_PLAIN] = {};
+    uint32_t  fNDtPlain = 0;
     uint32_t  fDeskW = 0, fDeskH = 0;
     uint64_t  fScanoutCapBytes = 0;   /* the allocation, for the largest desktop */
     /*

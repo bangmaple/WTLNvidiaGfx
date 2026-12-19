@@ -815,10 +815,31 @@ pause_sbt(const char *wmesg, sbintime_t sbt, sbintime_t pr, int flags)
 	return (e == 0 ? EWOULDBLOCK : e);
 }
 
+/*
+ * gpu-kernel-core15: LinuxKPI's cond_resched() (and sched_yield()) land here.  Linux's cond_resched() only yields when
+ * the scheduler already asked for it (need_resched); FreeBSD's yields always, and thread_block(NULL) on XNU is a full
+ * pass through the scheduler (and a switch whenever another thread is runnable here) - for EVERY 4 KB page of i915's
+ * shmem get_pages loop (i915_gem_shmem.c shmem_sg_alloc_table), inside the execbuffer of the submitting thread.  XNU
+ * preempts kernel threads by itself whenever preemption is enabled, which is everywhere cond_resched() may be called
+ * (it may sleep), so the voluntary yield adds nothing but its cost.  debug.xegfx_cond_resched: 0 = return (default),
+ * 1 = thread_block(NULL) as before.  yield()/kern_yield() (explicit yields in wait loops) are unchanged.
+ */
+int xg_cond_resched;
+volatile unsigned long long xg_yield_n, xg_yield_skipped, xg_yield_t;
+
 void
 sched_relinquish(struct thread *td)
 {
+	unsigned long long t0;
+
+	if (atomic_load_int(&xg_cond_resched) == 0) {
+		atomic_add_64(&xg_yield_skipped, 1);
+		return;
+	}
+	t0 = mach_absolute_time();
 	thread_block(NULL);
+	atomic_add_64(&xg_yield_t, mach_absolute_time() - t0);
+	atomic_add_64(&xg_yield_n, 1);
 }
 
 /* callouts take and drop their associated lock through these */

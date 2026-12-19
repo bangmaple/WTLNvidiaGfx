@@ -78,7 +78,7 @@ int xg_flip_unmap(unsigned int slot, unsigned long long surface_bytes);
 
 /* M3d core scanout: own GGTT slots for KAPI-allocated, physically contiguous buffers.  Both return 0 or -errno;
  * unmap is idempotent for an offset that is no longer mapped. */
-#define XG_SCANOUT_GGTT_MAX	2
+#define XG_SCANOUT_GGTT_MAX	4	/* X3/X4 (extdisp-extend): panel scanout, C1 cursor, two external display scanouts */
 int xg_scanout_ggtt_map(unsigned long long size, unsigned long long pa, unsigned long long *ggtt_out);
 int xg_scanout_ggtt_unmap(unsigned long long ggtt_offset, unsigned long long size);
 

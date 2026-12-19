@@ -446,9 +446,11 @@ static DEFINE_MUTEX(xg_surf_lock);
 static u32 xg_ticket_next;
 /* debug.xegfx_uhold (xg_kext.cpp) */
 u64 xg_surf_imports, xg_surf_pages, xg_surf_ns, xg_surf_ranges, xg_surf_frees, xg_surf_live, xg_surf_fail;
-int xg_surf_sync_on = 1;
+int xg_surf_sync_on = 2;	/* debug.xegfx_surf_sync: 0 off, 1 core14 (first 64 surfaces of an execbuffer), 2 all */
 static u64 xg_surf_sync_nodes;
 static atomic64_t xg_surf_sync_execs, xg_surf_sync_waits, xg_surf_sync_signaled, xg_surf_sync_same, xg_surf_sync_errs;
+static atomic64_t xg_surf_sync_ebs, xg_surf_sync_big, xg_surf_sync_dropped;	/* gpu-kernel-core15 */
+static unsigned int xg_surf_sync_max;
 
 static inline unsigned int
 xg_ptr_bucket(const void *p)
@@ -456,6 +458,26 @@ xg_ptr_bucket(const void *p)
 	unsigned long v = (unsigned long)p;
 
 	return (unsigned int)((v >> 6) ^ (v >> 14) ^ (v >> 22)) & (XG_SURF_SYNC_BUCKETS - 1);
+}
+
+/* gpu-kernel-core15: one execbuffer with seen IOSurface objects, dropped of them left out (debug.xegfx_surf_sync 1) */
+void
+xg_surf_sync_note(unsigned int seen, unsigned int dropped)
+{
+	atomic64_inc(&xg_surf_sync_ebs);
+	if (dropped)
+		atomic64_add(dropped, &xg_surf_sync_dropped);
+	if (seen > READ_ONCE(xg_surf_sync_max))
+		WRITE_ONCE(xg_surf_sync_max, seen);	/* racy by one sample at worst */
+}
+
+void
+xg_surf_sync_stats2(unsigned long long *ebs, unsigned long long *big, unsigned long long *dropped, unsigned int *max)
+{
+	*ebs = (unsigned long long)atomic64_read(&xg_surf_sync_ebs);
+	*big = (unsigned long long)atomic64_read(&xg_surf_sync_big);
+	*dropped = (unsigned long long)atomic64_read(&xg_surf_sync_dropped);
+	*max = READ_ONCE(xg_surf_sync_max);
 }
 
 void
@@ -894,24 +916,42 @@ xg_is_surf_obj(const struct drm_i915_gem_object *obj)
  * 3. Outside all locks, attaches pure software submission-gate dependencies via
  *    i915_sw_fence_await_dma_fence(&rq->submit, dep, 200ms, I915_FENCE_GFP) and marks
  *    I915_SCHED_HAS_EXTERNAL_CHAIN so NO hardware MI_SEMAPHORE_WAIT is ever emitted onto rcs0.
+ * gpu-kernel-core15: the arrays are carved from one block sized from the surfaces of this execbuffer (the old 2 KB
+ * stack block when it fits, else one allocation before the lock), so no surface, dependency or replaced fence is
+ * ever skipped: core14 kept at most 64 surfaces, 64 deps and 128 drops, and a full drops[] kept the OLDER fence of
+ * a context as the dep.
+ * Bounds: syncs <= n; deps <= n * SLOTS (one per visited slot); drops <= n * SLOTS (phase A: one per visited slot,
+ * a signaled slot or a replaced older dep) + n (phase B).  Evicting the oldest live slot in phase B stays safe:
+ * this execbuffer's fence sig was just made to wait for that slot's fence (phase A), so waiting for sig covers it.
  */
 int
 xg_surf_sync_exec_eb(struct drm_i915_gem_object **objs, unsigned int count,
     struct i915_request *rq, struct dma_fence *sig)
 {
-	struct xg_surf_sync *syncs[XG_SURF_SYNC_MAX_EB];
-	struct dma_fence *deps[XG_SURF_SYNC_MAX_DEPS];
-	struct dma_fence *drops[XG_SURF_SYNC_MAX_DROPS];
+	void *stack[XG_SURF_SYNC_MAX_EB + XG_SURF_SYNC_MAX_DEPS + XG_SURF_SYNC_MAX_DROPS], *heap = NULL, **blk = stack;
+	const size_t per = 2 + 2 * XG_SURF_SYNC_SLOTS;	/* pointers per surface: sync, SLOTS deps, SLOTS + 1 drops */
+	struct xg_surf_sync **syncs;
+	struct dma_fence **deps, **drops;
 	unsigned int n_syncs = 0, n_deps = 0, n_drops = 0, i, j, k;
 	unsigned long flags;
 	int err = 0;
 
 	if (!READ_ONCE(xg_surf_sync_on) || objs == NULL || count == 0 || rq == NULL)
 		return 0;
+	if (count * per > ARRAY_SIZE(stack)) {
+		heap = kvmalloc_array(count, sizeof(void *) * per, I915_FENCE_GFP);
+		if (heap == NULL)
+			return -ENOMEM;
+		blk = heap;
+		atomic64_inc(&xg_surf_sync_big);
+	}
+	syncs = (struct xg_surf_sync **)blk;
+	deps = (struct dma_fence **)(blk + count);
+	drops = deps + (size_t)count * XG_SURF_SYNC_SLOTS;
 
 	/* Step 1: resolve unique xg_surf_sync nodes under short leaf spinlock */
 	spin_lock_irqsave(&xg_surfobj_ht_lock, flags);
-	for (i = 0; i < count && n_syncs < XG_SURF_SYNC_MAX_EB; i++) {
+	for (i = 0; i < count; i++) {
 		struct drm_i915_gem_object *obj = objs[i];
 		struct xg_surfobj *so;
 		struct xg_surf_sync *sync = NULL;
@@ -924,17 +964,24 @@ xg_surf_sync_exec_eb(struct drm_i915_gem_object **objs, unsigned int count,
 				break;
 			}
 		}
-		if (sync == NULL)
-			continue;
-		for (j = 0; j < n_syncs; j++)
-			if (syncs[j] == sync)
-				break;
-		if (j == n_syncs)
+		if (sync != NULL)
 			syncs[n_syncs++] = sync;
 	}
 	spin_unlock_irqrestore(&xg_surfobj_ht_lock, flags);
-	if (n_syncs == 0)
+	/* de-duplicate outside the irq-off lock (core15: n can be hundreds); the execbuffer holds the objects, so their
+	 * xg_surfobj and its sync node (refcounted per surfobj) live until it is done */
+	for (i = 0, k = 0; i < n_syncs; i++) {
+		for (j = 0; j < k; j++)
+			if (syncs[j] == syncs[i])
+				break;
+		if (j == k)
+			syncs[k++] = syncs[i];
+	}
+	n_syncs = k;
+	if (n_syncs == 0) {
+		kvfree(heap);
 		return 0;
+	}
 
 	atomic64_add(n_syncs, &xg_surf_sync_execs);
 
@@ -950,12 +997,10 @@ xg_surf_sync_exec_eb(struct drm_i915_gem_object **objs, unsigned int count,
 			if (f == NULL)
 				continue;
 			if (test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &f->flags)) {
-				if (n_drops < XG_SURF_SYNC_MAX_DROPS) {
-					drops[n_drops++] = f;
-					s->slots[j].fence = NULL;
-					s->slots[j].ctx = 0;
-					s->slots[j].stamp = 0;
-				}
+				drops[n_drops++] = f;
+				s->slots[j].fence = NULL;
+				s->slots[j].ctx = 0;
+				s->slots[j].stamp = 0;
 				atomic64_inc(&xg_surf_sync_signaled);
 				continue;
 			}
@@ -968,14 +1013,14 @@ xg_surf_sync_exec_eb(struct drm_i915_gem_object **objs, unsigned int count,
 				if (deps[k] == f)
 					break;
 				if (deps[k]->context == f->context) {
-					if (dma_fence_is_later(f, deps[k]) && n_drops < XG_SURF_SYNC_MAX_DROPS) {
+					if (dma_fence_is_later(f, deps[k])) {
 						drops[n_drops++] = deps[k];
 						deps[k] = dma_fence_get(f);
 					}
 					break;
 				}
 			}
-			if (k == n_deps && n_deps < XG_SURF_SYNC_MAX_DEPS)
+			if (k == n_deps)
 				deps[n_deps++] = dma_fence_get(f);
 		}
 	}
@@ -1003,12 +1048,8 @@ xg_surf_sync_exec_eb(struct drm_i915_gem_object **objs, unsigned int count,
 			if (slot < 0)
 				slot = empty >= 0 ? empty : oldest;
 			if (s->slots[slot].fence != sig) {
-				if (s->slots[slot].fence != NULL) {
-					if (n_drops < XG_SURF_SYNC_MAX_DROPS)
-						drops[n_drops++] = s->slots[slot].fence;
-					else
-						continue; /* avoid leaking old fence if drops[] full */
-				}
+				if (s->slots[slot].fence != NULL)
+					drops[n_drops++] = s->slots[slot].fence;
 				s->slots[slot].fence = dma_fence_get(sig);
 				s->slots[slot].ctx = sig->context;
 				s->slots[slot].stamp = ++s->next_stamp;
@@ -1043,6 +1084,7 @@ xg_surf_sync_exec_eb(struct drm_i915_gem_object **objs, unsigned int count,
 		}
 		dma_fence_put(deps[i]);
 	}
+	kvfree(heap);
 	return err;
 }
 

@@ -15,6 +15,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IONVRAM.h>
+#include <IOKit/IOPlatformExpert.h>	/* fastboot: getConsoleInfo */
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <architecture/i386/pio.h>
@@ -42,6 +43,9 @@ int xg_display_disp_level(void);
 unsigned int xg_display_vbt_get(const void **data);
 int xg_display_children_get(const void **data, unsigned int *child_size);
 const void *xg_display_kms_kapi(void);
+const void *xg_display_ext_kapi(void);	/* X3 (extdisp-extend): the pipe B extended-display KAPI, NULL unless X3 is on */
+const void *xg_display_ext_kapi_n(unsigned int n);	/* X4: instance n (1 = pipe C) */
+int xg_display_x3_flip(unsigned int pipe, unsigned int ggtt);	/* X5 */
 unsigned int xg_display_kms_kapi_size(void);
 unsigned int xg_display_kms_kapi_version(void);
 void xg_display_set_measured_timing(const void *data, unsigned int len);
@@ -150,6 +154,30 @@ extern unsigned long long xg_spin_max_us;
 extern unsigned int xg_spin_long;
 /* the firmware's console image, when pipe A scans it out at probe; i915's stolen allocator starts after it */
 unsigned long long xg_boot_fb_phys, xg_boot_fb_size;
+
+/*
+ * fastboot (xegfxfastboot): the boot console as the kernel draws it (boot.efi's GOP framebuffer) -- physical base,
+ * geometry.  0 only while it is still the firmware's console: once an IOFramebuffer took it over, v_baseAddr is a
+ * kernel virtual address and the caller has nothing to copy.
+ */
+int
+xg_boot_console(unsigned long long *phys, unsigned int *w, unsigned int *h, unsigned int *rowbytes, unsigned int *depth)
+{
+	IOPlatformExpert *pe = IOService::getPlatform();
+	PE_Video v;
+
+	bzero(&v, sizeof(v));
+	if (pe == nullptr || pe->getConsoleInfo(&v) != kIOReturnSuccess || v.v_baseAddr == 0 || v.v_display != 1)
+		return (-1);
+	if ((unsigned long long)v.v_baseAddr >= (1ull << 46))	/* a virtual address: not the firmware console any more */
+		return (-1);
+	*phys = (unsigned long long)v.v_baseAddr;
+	*w = (unsigned int)v.v_width;
+	*h = (unsigned int)v.v_height;
+	*rowbytes = (unsigned int)v.v_rowBytes;
+	*depth = (unsigned int)v.v_depth;
+	return (0);
+}
 }
 
 class XeGfxResident : public IOService {
@@ -238,6 +266,7 @@ XeGfxResident::setPowerState(unsigned long ordinal, IOService *)
 
 /* "xgDrmIoctl" (minor, cmd, user arg, int *errno): DRM for WindowServer, through XeGfxAccel's user client */
 extern "C" int xg_display_kms_joiner_info(unsigned int *active, unsigned int *delta, unsigned int *gen);
+extern "C" int xg_display_audio_codec_wake(int enable);	/* hdmi-audio x3 */
 extern "C" int xg_display_kms_plane_layout(int want, int *cur);
 extern "C" int xg_display_kms_plane_layout2(int want, int *cur, unsigned int ccs_off, unsigned int ccs_pitch);
 struct xg_pipe_colour;
@@ -286,6 +315,11 @@ XeGfxResident::callPlatformFunctionImpl(const OSSymbol *name, bool wait, void *p
 		    (unsigned long long *)p3, (unsigned int *)p4);
 		return (err == 0 ? kIOReturnSuccess : kIOReturnError);
 	}
+	/* X5: "xgX3Flip" (pipe, ggtt): the accel's zero-copy frame on an extended pipe, 0 = back to the scanout */
+	if (name && name->isEqualTo("xgX3Flip")) {
+		int err = xg_display_x3_flip((unsigned int)(uintptr_t)p1, (unsigned int)(uintptr_t)p2);
+		return (err == 0 ? kIOReturnSuccess : kIOReturnNotReady);
+	}
 	if (name && name->isEqualTo("xgFlipMap") && p2) {
 		int err = xg_flip_map((unsigned int)(uintptr_t)p1, (unsigned long long)(uintptr_t)p4,
 		    (const unsigned long long *)p2, (unsigned int)(uintptr_t)p3);
@@ -324,6 +358,13 @@ XeGfxResident::callPlatformFunctionImpl(const OSSymbol *name, bool wait, void *p
 	 * with pipe B, every PLANE_SURF_1_A write needs PLANE_SURF_1_B = the same frame + delta (xg_display_hook.c). */
 	if (name && name->isEqualTo("xgJoinerInfo") && p1 && p2) {
 		int err = xg_display_kms_joiner_info((unsigned int *)p1, (unsigned int *)p2, (unsigned int *)p3);
+		return (err == 0 ? kIOReturnSuccess : kIOReturnNotReady);
+	}
+	/* "xgAudioCodecWake" (enable 0/1): hdmi-audio x3 -- i915_audio_component_codec_wake_override for the HDA driver
+	 * (VoodooHDA vhda-lateprobe=3 holds it around its link reset, as Linux hda_intel_init_chip does).  Only after A1
+	 * (NVRAM xegfx-disp-audio >= 1) powered the codec; kIOReturnNotReady otherwise. */
+	if (name && name->isEqualTo("xgAudioCodecWake")) {
+		int err = xg_display_audio_codec_wake(p1 != nullptr);
 		return (err == 0 ? kIOReturnSuccess : kIOReturnNotReady);
 	}
 	/* "xgPlaneLayout" (int want, int *cur out): §32.16 -- the primary plane scans Tile4 (1) or linear (0) frames; want
@@ -418,6 +459,19 @@ XeGfxDisplayNub::stop(IOService *provider)
 }
 
 static XeGfxDisplayNub *gDisplayNub;
+
+/*
+ * X3 (extdisp-extend-20261215): the external display's nub, published by xg_kms_ext_setup() once pipe B runs an extended
+ * desktop (NVRAM xegfx-disp-extend=1).  Its own class, so an XeGfxDisplay that predates X3 (personality on
+ * XeGfxDisplayNub) never binds a second panel framebuffer to it; XeGfxDisplay 0.6's XeGfxExtFramebuffer matches it.
+ */
+class XeGfxExtDisplayNub : public IOService {
+	OSDeclareDefaultStructors(XeGfxExtDisplayNub)
+};
+
+OSDefineMetaClassAndStructors(XeGfxExtDisplayNub, IOService)
+
+static XeGfxExtDisplayNub *gExtDisplayNub[2];	/* X4: one per extended instance */
 
 /*
  * XeGfx V2 (HP): out-of-process VideoToolbox decode. VideoToolbox lists the GPUs a decoder may depend on from
@@ -931,6 +985,61 @@ xg_display_nub_publish(int child_devices, int bdb_blocks)
 		gResident->setProperty("XeGfxDisplayNub", nub);
 }
 
+/* X3: called once from the display probe thread (xg_display_hook.c) after pipe B's extended commit */
+/* X4: instance n's nub (n = 0: pipe B, fb-index 1; n = 1: pipe C, fb-index 2) */
+extern "C" void xg_display_ext_nub_publish_n(unsigned int n);
+extern "C" void
+xg_display_ext_nub_publish_n(unsigned int n)
+{
+	const void *ekapi = xg_display_ext_kapi_n(n), *kapi = xg_display_kms_kapi();
+	IOPCIDevice *gpu;
+	XeGfxExtDisplayNub *nub;
+
+	if (n >= 2 || gExtDisplayNub[n] || ekapi == NULL || kapi == NULL)
+		return;
+	gpu = xg_find_pci(0x8086, 0x03, 0x00);
+	if (!gpu)
+		return;
+	nub = new XeGfxExtDisplayNub;
+	if (!nub || !nub->init()) {
+		if (nub)
+			nub->release();
+		gpu->release();
+		return;
+	}
+	{
+		uint64_t p = (uint64_t)(uintptr_t)ekapi, q = (uint64_t)(uintptr_t)kapi;
+
+		if (OSData *d = OSData::withBytes(&p, sizeof(p))) {
+			nub->setProperty("xegfx-kms-ext-kapi", d);
+			d->release();
+		}
+		if (OSData *d = OSData::withBytes(&q, sizeof(q))) {
+			nub->setProperty("xegfx-kms-kapi", d);	/* scanout alloc/free/get only */
+			d->release();
+		}
+	}
+	nub->setProperty("fb-index", (unsigned long long)(n + 1), 32);
+	nub->setProperty("xegfx-ext-version", (unsigned long long)(n == 0 ? 1 : 2), 32);
+	if (!nub->attach(gpu)) {
+		nub->release();
+		gpu->release();
+		return;
+	}
+	gpu->release();
+	nub->registerService();
+	gExtDisplayNub[n] = nub;
+	if (gResident)
+		gResident->setProperty(n == 0 ? "XeGfxExtDisplayNub" : "XeGfxExtDisplayNub2", nub);
+	IOLog("XeGfx: X3 extended-display nub published (fb-index %u)\n", n + 1);
+}
+
+extern "C" void
+xg_display_ext_nub_publish(void)
+{
+	xg_display_ext_nub_publish_n(0);
+}
+
 static int
 xg_probe(void)
 {
@@ -1344,6 +1453,31 @@ xg_vt_nub_publish(void)
 	if ((d = xg_vt_caps(av1, 1, 15)) != nullptr) {		/* seq_level_idx 15 = level 5.3 */
 		nub->setProperty("IOAVDAV1DecodeCapabilities", d);
 		d->release();
+	}
+	/*
+	 * MFX JPEG (libxejpegdec.dylib, ~/hackintosh/usb/video-jpeg-20261215): Apple's JPEGVideoDecoder.bundle item
+	 * jpeg.ajpeg ('jpeg'/'dmb1', VTIsHardwareAccelerated) is eligible only with IORegistryRequiredKey AppleJPEGNumCores
+	 * on a listed device. Its x86_64 slice has no code, so it is useful only when VTDecoderXPCService points the item at
+	 * the MFX decoder (XeMedia_Attach, flag /Library/GPUBundles/xemtl/enable-vt-jpeg). No x86_64 framework reads this key
+	 * (dyld shared cache: 0 occurrences). Separate gate: NVRAM xegfx-vt-jpeg=1.
+	 */
+	if (xg_nvram_u32("xegfx-vt-jpeg") == 1) {
+		nub->setProperty("AppleJPEGNumCores", 1ULL, 32);
+		IOLog("XeGfx V2: VT nub carries AppleJPEGNumCores (xegfx-vt-jpeg=1)\n");
+	}
+	/*
+	 * ProRes on Vulkan compute (libxevtcompute.dylib, ~/hackintosh/usb/video-prores-mp4v-20261215): Apple's
+	 * AppleAfterburnerProResDecoder.bundle item prores.afterburner (x86_64, VTIsHardwareAccelerated, ProRes 422/4444/RAW)
+	 * is eligible only with IORegistryRequiredKey IOAfterburnerProResDecode on a listed device. With the key every client
+	 * sees a hardware ProRes decoder (VTIsHardwareDecodeSupported('apcn') = YES); VTDecoderXPCService serves the item with
+	 * the compute decoder (XeCompute_Attach, flag /Library/GPUBundles/xemtl/enable-vt-prores). Without that, Apple's own
+	 * Afterburner factory fails cleanly (no Afterburner card: err 45) and VideoToolbox takes Apple's software decoder.
+	 * No x86_64 framework or bundle binary reads this key (dyld shared cache and plug-in scan: 0 occurrences; only the
+	 * bundle's Info.plist names it). Separate gate: NVRAM xegfx-vt-prores = 4-byte 1.
+	 */
+	if (xg_nvram_u32("xegfx-vt-prores") == 1) {
+		nub->setProperty("IOAfterburnerProResDecode", kOSBooleanTrue);
+		IOLog("XeGfx V2: VT nub carries IOAfterburnerProResDecode (xegfx-vt-prores=1)\n");
 	}
 	if ((d = OSDictionary::withCapacity(4)) != nullptr) {
 		xg_put(d, "gate", gate);
@@ -1789,12 +1923,24 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_eb, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LO
 /* §37.17: userptr holds (first pins of imported pages): count, pages, and where the time goes (fbsd/xg_vm.c) */
 extern "C" volatile unsigned long long xg_uhold_n, xg_uhold_pages, xg_uhold_t_total, xg_uhold_t_runs, xg_uhold_t_prepare,
     xg_uhold_t_physseg, xg_uhold_t_max, xg_uhold_new_runs, xg_uhold_shared, xg_unwire_pages, xg_unwire_t;
+extern "C" int xg_vm_shmem_run;	/* gemini-gpu-20261219: shmem pages per IOKit run */
+extern "C" volatile unsigned long long xg_vm_srun_runs, xg_vm_srun_pages, xg_vm_srun_fallbacks, xg_vm_srun_backoffs;
+SYSCTL_INT(_debug, OID_AUTO, xegfx_shmem_run, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_vm_shmem_run, 0,
+    "shmem GEM pages per IOKit allocation (core16 default 64, core15 16; 0 = one allocation per page, the old path)");
 extern "C" unsigned long long xg_surf_imports, xg_surf_pages, xg_surf_ns, xg_surf_ranges, xg_surf_frees, xg_surf_live,
     xg_surf_fail;
+/* gpu-kernel-core15: IOSurface implicit-sync mode and counters (xkpi xg_i915_map.c, i915_gem_execbuffer.c) */
+extern "C" int xg_surf_sync_on;
+extern "C" void xg_surf_sync_stats(unsigned long long *nodes, unsigned long long *execs, unsigned long long *waits,
+    unsigned long long *signaled, unsigned long long *same, unsigned long long *errs);
+extern "C" void xg_surf_sync_stats2(unsigned long long *ebs, unsigned long long *big, unsigned long long *dropped,
+    unsigned int *max);
+SYSCTL_INT(_debug, OID_AUTO, xegfx_surf_sync, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_surf_sync_on, 0,
+    "IOSurface cross-process GPU fence: 2 = every IOSurface of an execbuffer (core15), 1 = first 64 (core14), 0 = off");
 static int
 xegfx_uhold_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-	char buf[900];
+	char buf[1400];
 	uint64_t tot = 0, runs = 0, prep = 0, phys = 0, mx = 0, unw = 0;
 	absolutetime_to_nanoseconds(xg_uhold_t_total, &tot); absolutetime_to_nanoseconds(xg_uhold_t_runs, &runs);
 	absolutetime_to_nanoseconds(xg_uhold_t_prepare, &prep); absolutetime_to_nanoseconds(xg_uhold_t_physseg, &phys);
@@ -1811,10 +1957,106 @@ xegfx_uhold_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 		    "\nsurface imports %llu (%llu pages, %llu ranges, %llu ns/page), freed %llu, live %llu, failed %llu",
 		    xg_surf_imports, xg_surf_pages, xg_surf_ranges, xg_surf_pages ? xg_surf_ns / xg_surf_pages : 0ull,
 		    xg_surf_frees, xg_surf_live, xg_surf_fail);
+	if (n > 0 && n < (int)sizeof buf)
+		n += snprintf(buf + n, sizeof buf - (size_t)n, "\nshmem runs: max %d, runs %llu, pages %llu, fallbacks %llu, backoffs %llu",
+		    xg_vm_shmem_run, xg_vm_srun_runs, xg_vm_srun_pages, xg_vm_srun_fallbacks, xg_vm_srun_backoffs);
+	if (n > 0 && n < (int)sizeof buf) {
+		unsigned long long nodes, execs, waits, sig, same, errs, ebs, big, dropped;
+		unsigned int mx;
+
+		xg_surf_sync_stats(&nodes, &execs, &waits, &sig, &same, &errs);
+		xg_surf_sync_stats2(&ebs, &big, &dropped, &mx);
+		n += snprintf(buf + n, sizeof buf - (size_t)n,
+		    "\nsurf sync: mode %d, execbufs %llu (max %u surfaces, %llu large, %llu surfaces left out), nodes %llu, "
+		    "surface-execs %llu, waits %llu, signaled %llu, same-ctx %llu, errors %llu",
+		    xg_surf_sync_on, ebs, mx, big, dropped, nodes, execs, waits, sig, same, errs);
+	}
 	return SYSCTL_OUT(req, buf, (size_t)n + 1);
 }
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_uhold, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
     xegfx_uhold_sysctl, "A", "userptr page holds: count, pages and time per phase (prepare, physseg, runs, unwire)");
+
+/* gpu-kernel-core15: fresh shmem pages, stage by stage (fbsd/xg_vm.c, fbsd/xg_lock.c, xkpi i915_gem_pages.c) */
+extern "C" volatile unsigned long long xg_sp_grab_n, xg_sp_grab_t, xg_sp_iokit_t, xg_sp_setup_t, xg_sp_zero_t, xg_sp_ins_t,
+    xg_sp_zc_runs, xg_sp_zc_dirty, xg_sp_zc_t, xg_yield_n, xg_yield_skipped, xg_yield_t;
+extern "C" int xg_vm_shmem_zcheck, xg_cond_resched;
+/* gpu-kernel-core16: page-granular shmem allocations and the redundant memset (fbsd/xg_vm.c) */
+extern "C" int xg_vm_shmem_contig, xg_vm_shmem_memset;
+extern "C" volatile unsigned long long xg_sp_segs;
+SYSCTL_INT(_debug, OID_AUTO, xegfx_shmem_contig, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_vm_shmem_contig, 0,
+    "shmem allocations: 0 = page-granular, cut into physically adjacent runs (core16), 1 = physically contiguous runs (core15)");
+SYSCTL_INT(_debug, OID_AUTO, xegfx_shmem_memset, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_vm_shmem_memset, 0,
+    "shmem allocations: 0 = rely on IOKit's KMA_ZERO zero-fill (core16), 1 = zero them again with memset (core15)");
+extern "C" void xg_gp_stats(unsigned long long out[3]);
+/* gpu-kernel-core17: pool of freed shmem runs (fbsd/xg_vm.c), thread shadow lookups (fbsd/xg_kern.c) */
+extern "C" int xg_vm_shmem_pool;
+extern "C" unsigned long xg_vm_pool_npages;
+extern "C" volatile unsigned long long xg_sp_pool_hits, xg_sp_pool_pages, xg_sp_pool_t, xg_sp_pool_zero_t, xg_sp_pool_ins_t,
+    xg_sp_pool_puts, xg_sp_pool_drops, xg_sp_pool_drains;
+extern "C" volatile unsigned long xg_td_count, xg_td_long, xg_td_long_probes;
+extern "C" volatile unsigned int xg_td_max_probes;
+extern "C" const unsigned int xg_td_slots;
+SYSCTL_INT(_debug, OID_AUTO, xegfx_shmem_pool, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_vm_shmem_pool, 0,
+    "MB of freed shmem runs kept for reuse (drained 1 s after the last use); 0 = every run goes back to IOKit (core16c)");
+/* gpu-kernel-core18: memory pressure and low-watermark trim for the pool (shim/include/xg_vm_pool.h) */
+extern "C" int xg_vm_shmem_pool_policy, xg_vm_pool_level;
+extern "C" unsigned long long xg_vm_pool_cool_until;
+extern "C" volatile unsigned long xg_sp_pool_ret_pages, xg_sp_pool_press_n, xg_sp_pool_press_pages,
+    xg_sp_pool_cool_refused;
+SYSCTL_INT(_debug, OID_AUTO, xegfx_shmem_pool_policy, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_vm_shmem_pool_policy, 0,
+    "shmem pool: 1 = give back unused pages every second, all of it at memory pressure warn/critical (core18); 0 = only after 1 s idle (core17)");
+SYSCTL_INT(_debug, OID_AUTO, xegfx_cond_resched, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_cond_resched, 0,
+    "LinuxKPI cond_resched(): 0 = no voluntary thread_block (XNU preempts kernel threads itself; core15), 1 = thread_block(NULL) every call (core14)");
+SYSCTL_INT(_debug, OID_AUTO, xegfx_shmem_zcheck, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_vm_shmem_zcheck, 0,
+    "diagnostic: 1 = check whether IOKit already zero-filled each new shmem run before it is zeroed (counted in debug.xegfx_shmem_t)");
+static int
+xegfx_shmem_t_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	char buf[2000];
+	unsigned long long gp[3];
+
+	xg_gp_stats(gp);
+	const unsigned long long sp = xg_vm_srun_pages ? xg_vm_srun_pages : 1, gpp = gp[1] ? gp[1] : 1;
+	const unsigned long long gn = xg_sp_grab_n ? xg_sp_grab_n : 1;
+	int n = snprintf(buf, sizeof buf,
+	    "get_pages %llu objects, %llu pages, %llu us (%llu ns/page)\n"
+	    "grab %llu pages, %llu us (%llu ns/page, run allocation included)\n"
+	    "runs %llu (%llu pages): iokit %llu us (%llu ns/page), setup %llu us (%llu ns/page), zero %llu us (%llu ns/page), "
+	    "insert %llu us (%llu ns/page)\n"
+	    "cond_resched: %llu yields (%llu us, mode %d), %llu skipped\n"
+	    "zero check (mode %d): %llu runs, %llu not already zero, %llu us\n"
+	    "core16: contig %d, memset %d, %llu physical pieces (%llu.%02llu pages per piece)",
+	    gp[0], gp[1], gp[2] / 1000, gp[2] / gpp, xg_sp_grab_n, xg_sp_grab_t / 1000, xg_sp_grab_t / gn,
+	    xg_vm_srun_runs, xg_vm_srun_pages, xg_sp_iokit_t / 1000, xg_sp_iokit_t / sp, xg_sp_setup_t / 1000,
+	    xg_sp_setup_t / sp, xg_sp_zero_t / 1000, xg_sp_zero_t / sp, xg_sp_ins_t / 1000, xg_sp_ins_t / sp,
+	    xg_yield_n, xg_yield_t / 1000, xg_cond_resched, xg_yield_skipped, xg_vm_shmem_zcheck, xg_sp_zc_runs,
+	    xg_sp_zc_dirty, xg_sp_zc_t / 1000, xg_vm_shmem_contig, xg_vm_shmem_memset, xg_sp_segs,
+	    xg_vm_srun_pages / (xg_sp_segs ? xg_sp_segs : 1), xg_vm_srun_pages * 100 / (xg_sp_segs ? xg_sp_segs : 1) % 100);
+	const unsigned long long pp = xg_sp_pool_pages ? xg_sp_pool_pages : 1;
+	if (n > 0 && n < (int)sizeof buf)
+		n += snprintf(buf + n, sizeof buf - (size_t)n,
+		    "\ncore17 pool: %d MB, holds %lu pages; hits %llu (%llu pages): take %llu us (%llu ns/page), zero %llu us "
+		    "(%llu ns/page), insert %llu us (%llu ns/page); puts %llu, drops %llu, drains %llu"
+		    "\ncore17 thread shadows: %lu, lookups over 8 probes %lu (%lu probes); core18b: %u slots, max probe %u",
+		    xg_vm_shmem_pool, xg_vm_pool_npages, xg_sp_pool_hits, xg_sp_pool_pages, xg_sp_pool_t / 1000,
+		    xg_sp_pool_t / pp, xg_sp_pool_zero_t / 1000, xg_sp_pool_zero_t / pp, xg_sp_pool_ins_t / 1000,
+		    xg_sp_pool_ins_t / pp, xg_sp_pool_puts, xg_sp_pool_drops, xg_sp_pool_drains, xg_td_count, xg_td_long,
+		    xg_td_long_probes, xg_td_slots, xg_td_max_probes);
+	const unsigned long long now = mach_absolute_time(), cu = xg_vm_pool_cool_until;
+	if (n > 0 && n < (int)sizeof buf)
+		n += snprintf(buf + n, sizeof buf - (size_t)n,
+		    "\ncore18 pool policy %d: returned %lu pages; pressure level %d, pressure ticks %lu (%lu pages), "
+		    "cooldown %llu ms, puts refused in cooldown %lu",
+		    xg_vm_shmem_pool_policy, xg_sp_pool_ret_pages, xg_vm_pool_level, xg_sp_pool_press_n,
+		    xg_sp_pool_press_pages, cu > now ? (cu - now) / 1000000 : 0, xg_sp_pool_cool_refused);
+	if (n >= (int)sizeof buf)
+		n = (int)sizeof buf - 1;
+	return SYSCTL_OUT(req, buf, (size_t)n + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_shmem_t, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_shmem_t_sysctl, "A", "fresh shmem pages: time per stage (get_pages, grab, IOKit, setup, zero, insert, cond_resched)");
+static char xg_build_id[] = "core18b gpu-kernel-core18-20261219 (core18 4999b3b2 + 66 thread shadow table 65536 slots)";
+SYSCTL_STRING(_debug, OID_AUTO, xegfx_build, CTLFLAG_RD | CTLFLAG_LOCKED, xg_build_id, sizeof(xg_build_id), "XeGfx core build");
 
 /* §32.16: per-request queued->ready->done time, WindowServer vs the rest (i915_gem_execbuffer.c overlay) */
 extern "C" int xg_rq_stats_text(char *out, int max);
@@ -1909,6 +2151,16 @@ static struct sysctl_oid *const gOids[] = {
 	&sysctl__debug_xegfx_eb,
 	&sysctl__debug_xegfx_rq,
 	&sysctl__debug_xegfx_uhold,
+	&sysctl__debug_xegfx_shmem_run,
+	&sysctl__debug_xegfx_surf_sync,
+	&sysctl__debug_xegfx_cond_resched,
+	&sysctl__debug_xegfx_shmem_zcheck,
+	&sysctl__debug_xegfx_shmem_t,
+	&sysctl__debug_xegfx_shmem_contig,
+	&sysctl__debug_xegfx_shmem_memset,
+	&sysctl__debug_xegfx_shmem_pool,
+	&sysctl__debug_xegfx_shmem_pool_policy,
+	&sysctl__debug_xegfx_build,
 	&sysctl__debug_xegfx_gt,
 	&sysctl__debug_xegfx_gt_act,
 	&sysctl__debug_xegfx_gt_min,
@@ -2358,6 +2610,13 @@ xg_boot_sysctl_read(const char *name)
 	return v;
 }
 
+/* gpu-kernel-core18: the shmem pool's tick (fbsd/xg_vm.c, thread call, no lock held): 1 normal, 2 warn, 4 critical */
+extern "C" int
+xg_vm_pressure_level(void)
+{
+	return xg_boot_sysctl_read("kern.memorystatus_vm_pressure_level");
+}
+
 static int
 xg_boot_sysctl_write(const char *name, int v)
 {
@@ -2523,6 +2782,14 @@ _start(kmod_info_t *ki, void *)
 	 * (Legion N-225 to N-227). The guard can override both per experiment.
 	 */
 	strlcpy(xg_env, "compat.linuxkpi.i915_disable_display=1 compat.linuxkpi.i915_enable_guc=3", sizeof(xg_env));
+	/*
+	 * HP shutdown-fast: NVRAM xegfx-fastclose = 1 (sudo nvram xegfx-fastclose=%01%00%00%00) lets i915's postclose leave
+	 * a closing client's freed objects to mm.free_work (overlay i915_driver.c).  Absent or any other value: upstream.
+	 */
+	if (xg_nvram_u32("xegfx-fastclose") == 1) {
+		strlcat(xg_env, " xegfx.fastclose=1", sizeof(xg_env));
+		IOLog("XeGfx: fastclose armed by NVRAM xegfx-fastclose=1\n");
+	}
 	for (auto *o : gOids)
 		sysctl_register_oid(o);
 	IOService::publishResource("XeGfxArm");
@@ -2584,16 +2851,56 @@ _start(kmod_info_t *ki, void *)
 					uint32_t ext = xg_nvram_u32("xegfx-disp-ext");
 					char kv[64];
 
-					if (ext > 2)
-						ext = 2;
+					if (ext > 3)	/* X4: 3 = two extended displays (needs xegfx-disp-extend=1) */
+						ext = 3;
 					if (ext >= 1) {
 						snprintf(kv, sizeof(kv), " compat.linuxkpi.i915_xegfx_ext=%u", ext);
 						strlcat(xg_env, kv, sizeof(xg_env));
 						IOLog("XeGfx: X1 external display mirror armed by NVRAM xegfx-disp-ext=%u (%s)\n", ext,
-						    ext == 1 ? "HDMI" : "HDMI + Type-C DP");
+						    ext == 1 ? "HDMI" : ext == 2 ? "HDMI + Type-C DP" : "HDMI + Type-C DP, two extended (X4)");
 					}
 					if (gResident)
 						gResident->setProperty("XeGfxExtLevel", (unsigned long long)ext, 32);
+					/*
+					 * X3 (extdisp-extend-20261215): NVRAM xegfx-disp-extend = 1 makes the external display an
+					 * extended desktop (its own framebuffer) instead of the mirror.  Needs xegfx-disp-ext >= 1;
+					 * absent/0 = the X1 mirror exactly as before.  An older core ignores the key (mirror).
+					 */
+					if (ext >= 1 && xg_nvram_u32("xegfx-disp-extend") == 1) {
+						strlcat(xg_env, " compat.linuxkpi.i915_xegfx_extend=1", sizeof(xg_env));
+						IOLog("XeGfx: X3 extended desktop armed by NVRAM xegfx-disp-extend=1\n");
+						if (gResident)
+							gResident->setProperty("XeGfxExtendLevel", (unsigned long long)1, 32);
+						/* X3k (extdisp-extend step 2): NVRAM xegfx-disp-hotplug=1 polls the external connector and
+						 * turns pipe B off / on again at unplug / replug.  Absent = connected at boot only, as before. */
+						if (xg_nvram_u32("xegfx-disp-hotplug") == 1) {
+							strlcat(xg_env, " compat.linuxkpi.i915_xegfx_hotplug=1", sizeof(xg_env));
+							IOLog("XeGfx: X3k external-display hotplug armed by NVRAM xegfx-disp-hotplug=1\n");
+							if (gResident)
+								gResident->setProperty("XeGfxHotplugLevel", (unsigned long long)1, 32);
+						}
+					}
+				}
+				/*
+				 * A1/A2 (HP): NVRAM xegfx-disp-audio = 1 powers the display audio codec for the HDA link,
+				 * 2 also commits the X1 external output with audio and writes the hardware ELD.  kms 3 only;
+				 * absent/0 = unchanged (no audio register is touched).
+				 */
+				if (kms >= 3) {
+					uint32_t aud = xg_nvram_u32("xegfx-disp-audio");
+					char kv[64];
+
+					if (aud > 3)	/* hdmi-audio x3: 3 = A2 + CDCLK held >= 2 x BCLK (A3) */
+						aud = 3;
+					if (aud >= 1) {
+						snprintf(kv, sizeof(kv), " compat.linuxkpi.i915_xegfx_audio=%u", aud);
+						strlcat(xg_env, kv, sizeof(xg_env));
+						IOLog("XeGfx: A%u display audio armed by NVRAM xegfx-disp-audio=%u (%s)\n", aud, aud,
+						    aud == 1 ? "codec power" : aud == 2 ? "codec power + X1/X3 audio + hw ELD" :
+						    "codec power + X1/X3 audio + hw ELD + cdclk >= 192 MHz");
+					}
+					if (gResident)
+						gResident->setProperty("XeGfxAudioLevel", (unsigned long long)aud, 32);
 				}
 				if (kms >= 3) {
 					uint32_t mhz = 0, bw = 0, bh = 0;

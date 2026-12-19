@@ -62,6 +62,8 @@ static inline void smr_exit(smr_t smr) { }
 #include <dev/vt/vt.h>
 #include "xg_vm_xnu.h"
 #include "xg_vmap.h"
+#include "xg_xnu.h"
+#include "xg_vm_pool.h"
 
 static MALLOC_DEFINE(M_XGVM, "xgvm", "XeGfx VM shim");
 
@@ -110,7 +112,10 @@ struct xg_vm_run {
 	int		kind;
 	xg_vm_xmem_t	xm;
 	char		*kva;		/* the IOKit allocation's kernel mapping */
-	struct xg_vm_hold *hold;	/* USER */
+	struct xg_vm_hold *hold;	/* USER; PAGES runs cut from one scattered allocation (core16) */
+	struct xg_vm_run *next;		/* core16: the next run of a scattered allocation, used while it is set up;
+					   core17: the next run in the shmem pool */
+	int		pool;		/* core17: a shmem run, kept in the pool when its last page is freed */
 	struct vm_page	pages[];
 };
 
@@ -174,6 +179,9 @@ struct xg_vm_pmap {
 };
 PCTRIE_DEFINE(XG_VM_PMAP, xg_vm_pmap, pa, xg_vm_node_alloc, xg_vm_node_free);
 static struct pctrie xg_vm_pmaps;
+static struct mtx xg_vm_pool_mtx;	/* core17 shmem pool, below xg_vm_page_release() */
+static xg_call_t xg_vm_pool_call;
+static void xg_vm_pool_drain(void *p0, void *p1);
 static int xg_vm_kmap_insert(struct xg_vm_kmap *k);
 static struct xg_vm_kmap *xg_vm_kmap_find_locked(vm_offset_t va);
 static struct xg_vm_kmap *xg_vm_kmap_take(vm_offset_t kva, int kind);
@@ -226,6 +234,8 @@ static void
 xg_vm_setup(void)
 {
 	mtx_init(&xg_vm_mtx, "xgvm", NULL, MTX_DEF);
+	mtx_init(&xg_vm_pool_mtx, "xgvmpool", NULL, MTX_DEF);
+	xg_vm_pool_call = thread_call_allocate_with_options(xg_vm_pool_drain, NULL, XG_TC_PRIORITY_KERNEL, 0);
 	sx_init(&xg_vm_devsx, "xgvmdev");
 	pctrie_init(&xg_vm_runs);
 	pctrie_init(&xg_vm_kmaps);
@@ -627,7 +637,10 @@ xg_vm_run_destroy(struct xg_vm_run *r)
 	}
 	if (r->kind != XG_RUN_FICT)
 		atomic_subtract_long(&xg_vm_npages, r->npages);
-	xg_vm_x_release(r->xm);
+	if (r->hold != NULL)
+		xg_vm_hold_put(r->hold);	/* a piece of a scattered allocation: the last piece releases it */
+	else
+		xg_vm_x_release(r->xm);
 	free(r, M_XGVM);
 }
 
@@ -647,25 +660,62 @@ xg_vm_physmask(vm_paddr_t high, u_long alignment)
 	return (mask & ~(uint64_t)PAGE_MASK);
 }
 
+/* make a run with pa, kva and npages set findable: its page records, its DMAP range (PAGES) and the run trie */
+static int
+xg_vm_run_publish(struct xg_vm_run *r, vm_memattr_t ma)
+{
+	struct xg_vm_kmap *pk = NULL;
+	u_long i;
+
+	/* page runs take their attribute after zeroing (pmap_page_set_memattr), kmem runs are mapped with it */
+	for (i = 0; i < r->npages; i++)
+		xg_vm_page_init(&r->pages[i], r->pa + ptoa(i), r->kind == XG_RUN_KMEM ? ma : VM_MEMATTR_DEFAULT);
+	if (r->kind == XG_RUN_PAGES) {
+		/* the run's mapping, so DMAP_TO_PHYS and VIRT_IN_DMAP find its pages' addresses */
+		if ((pk = malloc(sizeof(*pk), M_XGVM, M_NOWAIT | M_ZERO)) == NULL)
+			return (ENOMEM);
+		pk->kva = (uint64_t)r->kva;
+		pk->size = ptoa(r->npages);
+		pk->kind = XG_KM_PAGES;
+		pk->pa = r->pa;
+		pk->run = r;
+	}
+	if (xg_vm_run_insert(r) != 0) {
+		free(pk, M_XGVM);
+		return (EBUSY);
+	}
+	if (pk != NULL && xg_vm_kmap_insert(pk) != 0) {
+		mtx_lock(&xg_vm_mtx);
+		XG_VM_RUN_PCTRIE_REMOVE(&xg_vm_runs, r->pa);
+		mtx_unlock(&xg_vm_mtx);
+		free(pk, M_XGVM);
+		return (ENOMEM);
+	}
+	atomic_add_long(&xg_vm_npages, r->npages);
+	return (0);
+}
+
 /* one contiguous IOKit allocation, checked against FreeBSD's low/high/boundary limits */
 static struct xg_vm_run *
 xg_vm_run_alloc(u_long npages, vm_paddr_t low, vm_paddr_t high, u_long alignment, vm_paddr_t boundary,
-    vm_memattr_t ma, int kind, void **kvap)
+    vm_memattr_t ma, int kind, void **kvap, unsigned long long *iokit_t)
 {
 	struct xg_vm_run *r;
-	struct xg_vm_kmap *pk = NULL;
 	unsigned long long pa;
 	void *kva;
 	vm_size_t size = ptoa(npages);
-	u_long i;
 
 	xg_vm_init();
 	if (npages == 0 || (alignment & (alignment - 1)) != 0 || (boundary & (boundary - 1)) != 0)
 		return (NULL);
 	if ((r = xg_vm_run_new(npages, kind)) == NULL)
 		return (NULL);
+	if (iokit_t != NULL)
+		*iokit_t -= mach_absolute_time();
 	r->xm = xg_vm_x_alloc(size, xg_vm_physmask(high, alignment), kind == XG_RUN_KMEM ? xg_vm_cache(ma) :
 	    XG_VM_CACHE_DEFAULT, &kva, &pa);
+	if (iokit_t != NULL)
+		*iokit_t += mach_absolute_time();
 	if (r->xm == NULL)
 		goto fail;
 	if (pa < low || pa + size - 1 > high || (alignment > 1 && (pa & (alignment - 1)) != 0) ||
@@ -676,42 +726,164 @@ xg_vm_run_alloc(u_long npages, vm_paddr_t low, vm_paddr_t high, u_long alignment
 	}
 	r->pa = pa;
 	r->kva = kva;
-	/* page runs take their attribute after zeroing (pmap_page_set_memattr), kmem runs are mapped with it */
-	for (i = 0; i < npages; i++)
-		xg_vm_page_init(&r->pages[i], pa + ptoa(i), kind == XG_RUN_KMEM ? ma : VM_MEMATTR_DEFAULT);
-	if (kind == XG_RUN_PAGES) {
-		/* the run's mapping, so DMAP_TO_PHYS and VIRT_IN_DMAP find its pages' addresses */
-		if ((pk = malloc(sizeof(*pk), M_XGVM, M_NOWAIT | M_ZERO)) == NULL)
-			goto fail;
-		pk->kva = (uint64_t)kva;
-		pk->size = size;
-		pk->kind = XG_KM_PAGES;
-		pk->pa = pa;
-		pk->run = r;
-	}
-	if (xg_vm_run_insert(r) != 0)
+	if (xg_vm_run_publish(r, ma) != 0)
 		goto fail;
-	if (pk != NULL && xg_vm_kmap_insert(pk) != 0) {
-		mtx_lock(&xg_vm_mtx);
-		XG_VM_RUN_PCTRIE_REMOVE(&xg_vm_runs, r->pa);
-		mtx_unlock(&xg_vm_mtx);
-		goto fail;
-	}
-	atomic_add_long(&xg_vm_npages, npages);
 	if (kvap != NULL)
 		*kvap = kva;
 	return (r);
 fail:
-	free(pk, M_XGVM);
 	xg_vm_x_release(r->xm);
 	free(r, M_XGVM);
 	return (NULL);
+}
+
+/*
+ * gpu-kernel-core17: a pool of freed shmem runs.  core16c measured (newbo 64 MB, agebench): IOKit 787-1051 ns per
+ * fresh page plus 214-603 ns of run setup, 60-70 % of get_pages, and it grows when XNU's free list is low (vm_stat:
+ * ~5000 free pages; every IOBufferMemoryDescriptor is kernel_memory_allocate(KMA_ZERO) + an IO-wire UPL of the same
+ * pages).  GPU clients free and reallocate the same sizes every frame (Graphite MSAA targets, newbo), so each freed
+ * byte went back to XNU and came straight back through that path.  Now a shmem run whose last page is freed stays
+ * published (trie, DMAP range, IOKit buffer) in this pool, up to debug.xegfx_shmem_pool MB; xg_vm_alloc_shmem takes
+ * pooled runs first, re-initialises their page records and zeroes them with memset (the pages held another
+ * client's data, so the memset is required here).  The pool drains (runs go back to IOKit) 1 s after its last put
+ * or take, from a thread call (sleepable).  debug.xegfx_shmem_pool=0: no new puts or takes, the rest drains in
+ * 1 s = core16c.
+ * gpu-kernel-core18: on a live desktop the GPU never pauses for 1 s, so core17's pool stayed at its cap (126 MB
+ * wired) whatever the rest of the system needed.  The thread call now ticks every XG_VM_POOL_IDLE while the pool
+ * holds runs and asks xg_vm_pool_keep() (xg_vm_pool.h) how much to keep: nothing at memorystatus warn/critical
+ * (then no pooling for XG_VM_POOL_COOL), otherwise all but the pages that sat unused for the whole tick.
+ * debug.xegfx_shmem_pool_policy=0: core17's rule.
+ */
+int xg_vm_shmem_pool = 128;	/* MB */
+volatile unsigned long long xg_sp_pool_hits, xg_sp_pool_pages, xg_sp_pool_t, xg_sp_pool_zero_t, xg_sp_pool_ins_t;
+volatile unsigned long long xg_sp_pool_puts, xg_sp_pool_drops, xg_sp_pool_drains;
+int xg_vm_shmem_pool_policy = 1;	/* core18: 0 = core17's idle rule only */
+volatile u_long xg_sp_pool_ret_pages, xg_sp_pool_press_n, xg_sp_pool_press_pages, xg_sp_pool_cool_refused;
+int xg_vm_pool_level = -1;		/* the last memorystatus level the tick read */
+unsigned long long xg_vm_pool_cool_until;	/* xg_vm_pool_mtx: mach_absolute_time; pooling off until then */
+static u_long xg_vm_pool_low;		/* xg_vm_pool_mtx: smallest xg_vm_pool_npages since the last tick */
+extern int xg_vm_pressure_level(void);	/* xnu/xg_kext.cpp: kern.memorystatus_vm_pressure_level, sleeps */
+u_long xg_vm_pool_npages;		/* xg_vm_pool_mtx */
+static struct xg_vm_run *xg_vm_pool;	/* xg_vm_pool_mtx, linked by next */
+static unsigned long long xg_vm_pool_used;	/* xg_vm_pool_mtx: mach_absolute_time of the last put or take */
+static int xg_vm_pool_armed;		/* xg_vm_pool_mtx: the drain call is scheduled */
+
+/* true when the run went to the pool; otherwise the caller destroys it.  Takes a mutex only (free paths may sleep) */
+static bool
+xg_vm_pool_put(struct xg_vm_run *r)
+{
+	u_long cap = (u_long)MAX(xg_vm_shmem_pool, 0) * (1024 * 1024 / PAGE_SIZE);
+	unsigned long long now;
+	bool arm;
+
+	if (!r->pool || xg_vm_pool_call == NULL)
+		return (false);
+	mtx_lock(&xg_vm_pool_mtx);
+	now = mach_absolute_time();
+	if (!xg_vm_pool_open(xg_vm_shmem_pool_policy, now, xg_vm_pool_cool_until)) {
+		mtx_unlock(&xg_vm_pool_mtx);
+		atomic_add_64(&xg_sp_pool_cool_refused, 1);
+		return (false);
+	}
+	if (xg_vm_pool_npages + r->npages > cap) {
+		mtx_unlock(&xg_vm_pool_mtx);
+		atomic_add_64(&xg_sp_pool_drops, 1);
+		return (false);
+	}
+	r->next = xg_vm_pool;
+	xg_vm_pool = r;
+	xg_vm_pool_npages += r->npages;
+	xg_vm_pool_used = now;
+	arm = !xg_vm_pool_armed;
+	xg_vm_pool_armed = 1;
+	mtx_unlock(&xg_vm_pool_mtx);
+	if (arm)
+		thread_call_enter1_delayed(xg_vm_pool_call, NULL, now + XG_VM_POOL_IDLE);
+	atomic_add_64(&xg_sp_pool_puts, 1);
+	return (true);
+}
+
+/* pooled runs holding at least want pages if the pool has them (the last one may go past want), linked by next */
+static struct xg_vm_run *
+xg_vm_pool_take(u_long want, u_long *got)
+{
+	struct xg_vm_run *head = NULL, **tail = &head, *r;
+	u_long n = 0;
+
+	mtx_lock(&xg_vm_pool_mtx);
+	while (n < want && (r = xg_vm_pool) != NULL) {
+		xg_vm_pool = r->next;
+		xg_vm_pool_npages -= r->npages;
+		n += r->npages;
+		*tail = r;
+		tail = &r->next;
+	}
+	*tail = NULL;
+	if (head != NULL)
+		xg_vm_pool_used = mach_absolute_time();
+	if (xg_vm_pool_npages < xg_vm_pool_low)
+		xg_vm_pool_low = xg_vm_pool_npages;
+	mtx_unlock(&xg_vm_pool_mtx);
+	*got = n;
+	return (head);
+}
+
+/*
+ * thread call, every XG_VM_POOL_IDLE while the pool holds runs: keep what xg_vm_pool_keep() says, give the rest back
+ * to IOKit.  Kept are the newest runs (the list head, where takes come from); the tail sat unused the longest.
+ */
+static void
+xg_vm_pool_drain(void *p0, void *p1)
+{
+	struct xg_vm_pool_tick t;
+	struct xg_vm_run *list, **pp, *r;
+	unsigned long long now;
+	u_long keep, kept, ret;
+	bool more;
+
+	t.policy = xg_vm_shmem_pool_policy;
+	t.pool_mb = xg_vm_shmem_pool;
+	/* sysctlbyname: sleepable, so before the pool mutex; core17's rule does not need it */
+	t.level = t.policy ? xg_vm_pressure_level() : 1;
+	if (t.policy)
+		xg_vm_pool_level = t.level;
+	mtx_lock(&xg_vm_pool_mtx);
+	now = mach_absolute_time();
+	t.npages = xg_vm_pool_npages;
+	t.low = xg_vm_pool_low;
+	t.idle = now - xg_vm_pool_used;
+	keep = xg_vm_pool_keep(&t, now, &xg_vm_pool_cool_until);
+	for (pp = &xg_vm_pool, kept = 0; *pp != NULL && kept + (*pp)->npages <= keep; pp = &(*pp)->next)
+		kept += (*pp)->npages;
+	list = *pp;
+	*pp = NULL;
+	ret = xg_vm_pool_npages - kept;
+	xg_vm_pool_npages = kept;
+	xg_vm_pool_low = kept;
+	more = xg_vm_pool != NULL;
+	xg_vm_pool_armed = more;
+	mtx_unlock(&xg_vm_pool_mtx);
+	if (more)
+		thread_call_enter1_delayed(xg_vm_pool_call, NULL, now + XG_VM_POOL_IDLE);
+	if (t.policy && t.pool_mb > 0 && t.level >= XG_VM_POOL_WARN) {
+		atomic_add_64(&xg_sp_pool_press_n, 1);
+		atomic_add_64(&xg_sp_pool_press_pages, ret);
+	}
+	if (list != NULL) {
+		atomic_add_64(&xg_sp_pool_drains, 1);
+		atomic_add_64(&xg_sp_pool_ret_pages, ret);
+	}
+	while ((r = list) != NULL) {
+		list = r->next;
+		xg_vm_run_destroy(r);
+	}
 }
 
 static void
 xg_vm_page_release(vm_page_t m)
 {
 	struct xg_vm_run *r = xg_vm_run_find(m->phys_addr);
+	u_long old;
 
 	if (r == NULL)
 		panic("xegfx: vm: free of page %p (pa 0x%lx) the shim does not own", m, (u_long)m->phys_addr);
@@ -725,7 +897,10 @@ xg_vm_page_release(vm_page_t m)
 			printf("xegfx: vm: page_release on USER page %p (pa 0x%lx)\n", m, (u_long)m->phys_addr);
 		return;
 	}
-	if (atomic_fetchadd_long(&r->nlive, -1) == 1)
+	/* a pooled run is still findable with nlive 0: a second free of its page must not wrap nlive */
+	if ((old = atomic_fetchadd_long(&r->nlive, -1)) == 0)
+		panic("xegfx: vm: free of page %p (pa 0x%lx) that is already free", m, (u_long)m->phys_addr);
+	if (old == 1 && !xg_vm_pool_put(r))
 		xg_vm_run_destroy(r);
 }
 
@@ -752,7 +927,7 @@ vm_page_alloc_noobj_contig_domain(int domain, int req, u_long npages, vm_paddr_t
 
 	for (;;) {
 		r = xg_vm_run_alloc(npages, low, high, MAX(alignment, PAGE_SIZE), boundary, memattr, XG_RUN_PAGES,
-		    NULL);
+		    NULL, NULL);
 		if (r != NULL)
 			break;
 		if ((req & (VM_ALLOC_WAITOK | VM_ALLOC_WAITFAIL)) == 0)
@@ -1185,9 +1360,245 @@ vm_page_grab_iter(vm_object_t object, vm_pindex_t pindex, int allocflags, struct
 	return (m);
 }
 
+/*
+ * gemini-gpu-20261219: shmem (swap object) pages in multi-page runs.  i915's shmem get_pages grabs an object's pages
+ * one at a time (linuxkpi shmem_read_mapping_page_gfp -> vm_page_grab_valid), and every missing page used to be its
+ * own physically contiguous IOBufferMemoryDescriptor: ~7 us a page, ~120 ms inside execbuffer (eb_pin_vma) for the
+ * first bind of a 64 MB object.  Chrome's Skia Graphite allocates fresh 20-50 MB MSAA colour/depth targets almost
+ * every frame of an animation (gemini.google.com), so each submit took ~60 ms and the GPU sat idle.
+ * On a miss in a swap object, allocate the hole that follows pindex (at most xg_vm_shmem_run pages, never past the
+ * object's end) as ONE run, zero it once, and insert its pages valid and unbusied, as pages a put_pages left behind;
+ * the next grabs find them.  pindex's page is returned exclusive-busied, like xg_vm_alloc_obj().  Pages of a run are
+ * freed one by one (nlive), as for any multi-page run.  XNU's contiguous scan can be slow when RAM is fragmented: a
+ * failed or slow (> 20 ms) run allocation turns runs off for 60 s (single pages, the old path).
+ */
+int xg_vm_shmem_run = 64;	/* pages per allocation (core16: 256 KB, core15: 16); 0 or 1 = one IOKit allocation per page */
+volatile unsigned long long xg_vm_srun_runs, xg_vm_srun_pages, xg_vm_srun_fallbacks, xg_vm_srun_backoffs;
+/*
+ * gpu-kernel-core15: where a fresh shmem page's time goes, read by debug.xegfx_shmem_t (xg_kext.cpp); mach_absolute_time
+ * units = ns on x86.  grab: every vm_page_grab_valid() on a swap object (the per-page call of i915's shmem get_pages,
+ * run allocation included); iokit: xg_vm_x_alloc (IOBufferMemoryDescriptor, contiguous) of shmem runs, failed tries
+ * included; setup: the rest of xg_vm_run_alloc (run record, page records, run/kmap tries); zero: the run memset;
+ * insert: the run's pages into the object.  debug.xegfx_shmem_zcheck=1 (diagnostic, default 0): before the memset,
+ * look at the run as IOKit returned it and count runs that were not already all zero (dirty 0 over many runs = XNU
+ * zero-fills these buffers itself, so the memset is a second zeroing).
+ */
+volatile unsigned long long xg_sp_grab_n, xg_sp_grab_t, xg_sp_iokit_t, xg_sp_setup_t, xg_sp_zero_t, xg_sp_ins_t;
+volatile unsigned long long xg_sp_zc_runs, xg_sp_zc_dirty, xg_sp_zc_t;
+int xg_vm_shmem_zcheck;
+/*
+ * gpu-kernel-core16.  Both are runtime switches (debug.xegfx_shmem_contig, debug.xegfx_shmem_memset):
+ * shmem_contig 0: a shmem allocation is one page-granular IOKit buffer (xg_vm_x_alloc_pages), cut into runs of
+ *   physically adjacent pages.  i915 needs no contiguity here: shmem_sg_alloc_table() starts a new sg entry at every
+ *   pfn gap and PTEs are written per page.  core15 (1) asked IOKit for contiguous runs, i.e. XNU's cpm_allocate()
+ *   scan of the vm_pages array, whose cost grew with uptime (1012 -> 1588 ns/page in 3 h, fragmentation).
+ * shmem_memset 0: no second zeroing.  Both IOKit paths zero by contract: IOBufferMemoryDescriptor with a physical
+ *   mask -> IOKernelAllocateWithPhysicalRestrict() always passes KMA_ZERO, and cpm_allocate() (contiguous) and
+ *   vm_page_alloc_list() (page-granular) pmap_zero_page() every page for KMA_ZERO (xnu-12377 iokit/Kernel/IOLib.cpp,
+ *   osfmk/vm/vm_resident.c).  core15's zcheck agreed: 39172 runs, 0 not already zero.  1 = core15's memset.
+ * xg_sp_segs: physical pieces (runs) per allocation, i.e. how fragmented the pages IOKit returned are.
+ */
+int xg_vm_shmem_contig, xg_vm_shmem_memset;
+volatile unsigned long long xg_sp_segs;
+static volatile unsigned long long xg_vm_srun_until;	/* mach_absolute_time: no runs before this */
+#define	XG_VM_SRUN_SLOW	20000000ull	/* mach_absolute_time units are ns on x86 */
+#define	XG_VM_SRUN_COOL	60000000000ull
+
+/*
+ * core16: npages zeroed pages from one page-granular IOKit allocation, as runs of physically adjacent pages linked
+ * by r->next in page order.  The runs share the allocation through a hold (one reference per run, plus the
+ * builder's until it is done); the last freed page of the last run releases it.
+ */
+static struct xg_vm_run *
+xg_vm_run_alloc_scattered(u_long npages, unsigned long long *iokit_t)
+{
+	struct xg_vm_hold *h;
+	struct xg_vm_run *head = NULL, **tail = &head, *r, *n;
+	unsigned long long *pa;
+	char *kva;
+	u_long i, j;
+
+	xg_vm_init();
+	if ((pa = malloc(npages * sizeof(*pa), M_XGVM, M_NOWAIT)) == NULL)
+		return (NULL);
+	if ((h = malloc(sizeof(*h), M_XGVM, M_NOWAIT | M_ZERO)) == NULL) {
+		free(pa, M_XGVM);
+		return (NULL);
+	}
+	*iokit_t -= mach_absolute_time();
+	h->xm = xg_vm_x_alloc_pages((unsigned int)npages, (void **)&kva, pa);
+	*iokit_t += mach_absolute_time();
+	if (h->xm == NULL) {
+		free(h, M_XGVM);
+		free(pa, M_XGVM);
+		return (NULL);
+	}
+	h->refs = 1;
+	for (i = 0; i < npages; i = j) {
+		for (j = i + 1; j < npages && pa[j] == pa[j - 1] + PAGE_SIZE; j++)
+			;
+		if ((r = xg_vm_run_new(j - i, XG_RUN_PAGES)) == NULL)
+			goto fail;
+		r->pa = pa[i];
+		r->kva = kva + ptoa(i);
+		r->hold = h;
+		atomic_add_int(&h->refs, 1);
+		if (xg_vm_run_publish(r, VM_MEMATTR_DEFAULT) != 0) {
+			atomic_subtract_int(&h->refs, 1);
+			free(r, M_XGVM);
+			goto fail;
+		}
+		*tail = r;
+		tail = &r->next;
+	}
+	free(pa, M_XGVM);
+	xg_vm_hold_put(h);
+	return (head);
+fail:
+	for (r = head; r != NULL; r = n) {
+		n = r->next;
+		xg_vm_run_destroy(r);
+	}
+	free(pa, M_XGVM);
+	xg_vm_hold_put(h);
+	return (NULL);
+}
+
+static vm_page_t
+xg_vm_alloc_shmem(vm_object_t object, vm_pindex_t pindex, int req, struct pctrie_iter *pages)
+{
+	struct xg_vm_run *r = NULL, *s, *n;
+	u_long max = (u_long)MAX(xg_vm_shmem_run, 0), hole, i, used, pieces = 0, got;
+	unsigned long long t0, t1, iokit;
+	bool pooled = false;
+	vm_page_t m;
+
+	if (max < 2 || (object->flags & OBJ_SWAP) == 0 || object->memattr != VM_MEMATTR_DEFAULT ||
+	    pindex + 1 >= object->size || mach_absolute_time() < xg_vm_srun_until)
+		return (xg_vm_alloc_obj(object, pindex, req, pages));
+	max = MIN(max, (u_long)(object->size - pindex));
+	for (hole = 1; hole < max && vm_radix_lookup(&object->rtree, pindex + hole) == NULL; hole++)
+		;
+	if (hole < 2)
+		return (xg_vm_alloc_obj(object, pindex, req, pages));
+	t0 = mach_absolute_time();
+	iokit = 0;
+	if (xg_vm_shmem_pool > 0 && (r = xg_vm_pool_take(hole, &got)) != NULL) {
+		/* core17: freed runs, still published; fresh page records as xg_vm_run_publish() makes them */
+		pooled = true;
+		hole = MIN(hole, got);
+		for (s = r; s != NULL; s = s->next) {
+			for (i = 0; i < s->npages; i++) {
+				bzero(&s->pages[i], sizeof(s->pages[i]));
+				xg_vm_page_init(&s->pages[i], s->pa + ptoa(i), VM_MEMATTR_DEFAULT);
+			}
+			s->nlive = s->npages;
+		}
+		t1 = mach_absolute_time();
+		atomic_add_64(&xg_sp_pool_t, t1 - t0);
+	} else {
+		for (; hole >= 2; hole >>= 1) {
+			r = xg_vm_shmem_contig ? xg_vm_run_alloc(hole, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0,
+			    VM_MEMATTR_DEFAULT, XG_RUN_PAGES, NULL, &iokit) : xg_vm_run_alloc_scattered(hole, &iokit);
+			if (r != NULL)
+				break;
+			atomic_add_64(&xg_vm_srun_fallbacks, 1);
+		}
+		t1 = mach_absolute_time();
+		atomic_add_64(&xg_sp_iokit_t, iokit);
+		atomic_add_64(&xg_sp_setup_t, t1 - t0 - iokit);
+		if (r == NULL || t1 - t0 > XG_VM_SRUN_SLOW) {
+			xg_vm_srun_until = t1 + XG_VM_SRUN_COOL;
+			atomic_add_64(&xg_vm_srun_backoffs, 1);
+		}
+		if (r == NULL)
+			return (xg_vm_alloc_obj(object, pindex, req, pages));
+		for (s = r; s != NULL; s = s->next)
+			s->pool = 1;
+	}
+	for (s = r; s != NULL && xg_vm_shmem_zcheck && !pooled; s = s->next) {
+		const uint64_t *w = (const uint64_t *)s->kva, *e = w + ptoa(s->npages) / sizeof(*w);
+		uint64_t acc = 0;
+
+		t0 = mach_absolute_time();
+		while (w < e)
+			acc |= *w++;
+		atomic_add_64(&xg_sp_zc_runs, 1);
+		if (acc != 0)
+			atomic_add_64(&xg_sp_zc_dirty, 1);
+		atomic_add_64(&xg_sp_zc_t, mach_absolute_time() - t0);
+	}
+	t0 = mach_absolute_time();
+	for (s = r; s != NULL && (xg_vm_shmem_memset || pooled); s = s->next)
+		memset(s->kva, 0, ptoa(s->npages));
+	t1 = mach_absolute_time();
+	atomic_add_64(pooled ? &xg_sp_pool_zero_t : &xg_sp_zero_t, t1 - t0);
+	for (used = 0, s = r, i = 0; used < hole; used++) {
+		if (i == s->npages) {		/* scattered: the next physical piece */
+			s = s->next;
+			i = 0;
+		}
+		m = &s->pages[i++];
+		m->flags |= PG_ZERO;
+		if (used > 0)
+			m->valid = VM_PAGE_BITS_ALL;
+		m->busy_lock = used == 0 ? VPB_CURTHREAD_EXCLUSIVE : VPB_UNBUSIED;
+		if (xg_vm_insert(m, object, pindex + used) != 0) {
+			m->busy_lock = VPB_UNBUSIED;
+			break;
+		}
+	}
+	atomic_add_64(pooled ? &xg_sp_pool_ins_t : &xg_sp_ins_t, mach_absolute_time() - t1);
+	/* never inserted: drop each run's live count; a run's last release frees it, so read next and npages first */
+	for (s = r, i = 0; s != NULL; s = n) {
+		u_long j, np = s->npages;
+
+		n = s->next;
+		pieces++;
+		for (j = 0; j < np; j++, i++)
+			if (i >= used)
+				xg_vm_page_release(&s->pages[j]);
+	}
+	if (pages != NULL)
+		pctrie_iter_reset(pages);
+	if (used == 0)
+		return (xg_vm_alloc_obj(object, pindex, req, pages));
+	if (pooled) {
+		atomic_add_64(&xg_sp_pool_hits, 1);
+		atomic_add_64(&xg_sp_pool_pages, used);
+	} else {
+		atomic_add_64(&xg_vm_srun_runs, 1);
+		atomic_add_64(&xg_vm_srun_pages, used);
+		atomic_add_64(&xg_sp_segs, pieces);
+	}
+	m = &r->pages[0];
+	if ((req & VM_ALLOC_WIRED) != 0)
+		xg_vm_wire(m);
+	if ((req & VM_ALLOC_SBUSY) != 0)
+		m->busy_lock = VPB_SHARERS_WORD(1);
+	return (m);
+}
+
 /* swap objects have no backing store here, so a missing page is a zero-filled one (vm_page_zero_invalid) */
+static int xg_vm_grab_valid(vm_page_t *mp, vm_object_t object, vm_pindex_t pindex, int allocflags);
+
 int
 vm_page_grab_valid(vm_page_t *mp, vm_object_t object, vm_pindex_t pindex, int allocflags)
+{
+	unsigned long long t0;
+	int rv;
+
+	if ((object->flags & OBJ_SWAP) == 0)
+		return (xg_vm_grab_valid(mp, object, pindex, allocflags));
+	t0 = mach_absolute_time();
+	rv = xg_vm_grab_valid(mp, object, pindex, allocflags);
+	atomic_add_64(&xg_sp_grab_t, mach_absolute_time() - t0);
+	atomic_add_64(&xg_sp_grab_n, 1);
+	return (rv);
+}
+
+static int
+xg_vm_grab_valid(vm_page_t *mp, vm_object_t object, vm_pindex_t pindex, int allocflags)
 {
 	struct pctrie_iter pages;
 	vm_page_t m;
@@ -1218,7 +1629,7 @@ vm_page_grab_valid(vm_page_t *mp, vm_object_t object, vm_pindex_t pindex, int al
 			*mp = NULL;
 			return (VM_PAGER_FAIL);
 		}
-		if ((m = xg_vm_alloc_obj(object, pindex, pflags, &pages)) != NULL)
+		if ((m = xg_vm_alloc_shmem(object, pindex, pflags, &pages)) != NULL)
 			break;
 	}
 	if ((m->flags & PG_ZERO) == 0)
@@ -1513,7 +1924,7 @@ kmem_alloc_contig(vm_size_t size, int flags, vm_paddr_t low, vm_paddr_t high, u_
 	if (size == 0 || (k = malloc(sizeof(*k), M_XGVM, M_NOWAIT | M_ZERO)) == NULL)
 		return (NULL);
 	r = xg_vm_run_alloc(atop(size), low, high, MAX(alignment, PAGE_SIZE), boundary, memattr, XG_RUN_KMEM,
-	    &kva);
+	    &kva, NULL);
 	if (r == NULL) {
 		free(k, M_XGVM);
 		return (NULL);
@@ -1705,13 +2116,11 @@ xg_vm_vmap_pa_wc(const unsigned long long *pa, unsigned int n)
 {
 	struct xg_vm_vmap *v;
 	volatile char *va;
-	unsigned int i, bad;
+	unsigned int bad;
 
 	va = xg_vm_vmap_pa_cache(pa, n, XG_VM_CACHE_WC_RAM);
 	if (va == NULL)
 		return (NULL);
-	for (i = 0; i < n; i++)		/* IOKit faults in only the first page of each run */
-		(void)va[ptoa(i)];
 	bad = (unsigned int)xg_vm_x_cachemode(__DEVOLATILE(void *, va), ptoa(n), 1);
 	mtx_lock(&xg_vm_mtx);
 	LIST_FOREACH(v, &xg_vm_vmaps, link)
@@ -1753,6 +2162,17 @@ xg_vm_vmap_pa_cache(const unsigned long long *pa, unsigned int n, int cache)
 		free(v, M_XGVM);
 		return (NULL);
 	}
+	/*
+	 * core16b: for a kernel map of physical ranges IOKit resolves only the first page of each range (the M1 WC
+	 * path below already had to touch every page); the rest fault in on first touch. Linux vmap() callers write
+	 * with interrupts off (GuC CT under spin_lock_irqsave), where that fault is fatal (12-19 21:46 panic in
+	 * ct_write, CR2 = map + 0x1000). Touch every page here, in sleepable context, so the map is complete.
+	 * The touch must be a write: a read fault enters the page read-only and the later write still faults
+	 * (22:04 panic, same ct_write, error code 3 = present + write). lock or $0 writes without changing the byte,
+	 * atomically against any other CPU using the pages; vmap maps are always writable (xg_vm_x_map_kernel).
+	 */
+	for (i = 0; i < n; i++)
+		__asm__ __volatile__("lock; orb $0, %0" : "+m" (((volatile char *)va)[ptoa(i)]) : : "memory");
 	v->va = va;
 	mtx_lock(&xg_vm_mtx);
 	LIST_INSERT_HEAD(&xg_vm_vmaps, v, link);

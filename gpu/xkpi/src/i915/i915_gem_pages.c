@@ -97,9 +97,22 @@ void __i915_gem_object_set_pages(struct drm_i915_gem_object *obj,
 	}
 }
 
+/* gpu-kernel-core15: shmem get_pages calls, pages and time (debug.xegfx_shmem_t, shim xg_kext.cpp) */
+static atomic64_t xg_gp_n, xg_gp_pages, xg_gp_ns;
+void xg_gp_stats(unsigned long long out[3]);
+void
+xg_gp_stats(unsigned long long out[3])
+{
+	out[0] = atomic64_read(&xg_gp_n);
+	out[1] = atomic64_read(&xg_gp_pages);
+	out[2] = atomic64_read(&xg_gp_ns);
+}
+
 int ____i915_gem_object_get_pages(struct drm_i915_gem_object *obj)
 {
 	struct drm_i915_private *i915 = to_i915(obj->base.dev);
+	const bool shmem = obj->ops == &i915_gem_shmem_ops;
+	u64 t0 = 0;
 	int err;
 
 	assert_object_held_shared(obj);
@@ -110,8 +123,15 @@ int ____i915_gem_object_get_pages(struct drm_i915_gem_object *obj)
 		return -EFAULT;
 	}
 
+	if (shmem)
+		t0 = ktime_get_ns();
 	err = obj->ops->get_pages(obj);
 	GEM_BUG_ON(!err && !i915_gem_object_has_pages(obj));
+	if (shmem && err == 0) {
+		atomic64_inc(&xg_gp_n);
+		atomic64_add(obj->base.size >> PAGE_SHIFT, &xg_gp_pages);
+		atomic64_add(ktime_get_ns() - t0, &xg_gp_ns);
+	}
 
 	return err;
 }

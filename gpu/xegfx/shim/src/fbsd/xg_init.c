@@ -99,11 +99,14 @@ xg_run_set(const char *set, int reverse)
  * tunables, queues), 3 the bus and DMA layers (newbus over every IOPCIDevice), 4 the drivers' SYSINITs (drm, i915
  * probe). Stage 2, a read-only look at the GPU, lives on the XNU side. Each stage runs once.
  */
+void xg_mem_init(void);
+
 void
 xg_start_stage(int stage)
 {
 	switch (stage) {
 	case 1:
+		xg_mem_init();		/* patch 57: before anything can allocate M_NOWAIT */
 		xg_kern_init();
 		xg_sched_init();
 		xg_vm_init();

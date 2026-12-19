@@ -51,6 +51,14 @@ int xg_display_kms_level(void);
 /* X1 (HP): external outputs, compat.linuxkpi.i915_xegfx_ext: 0 off, 1 keep HDMI on non-Type-C ports and mirror it
  * on pipe B, 2 also keep the Type-C DP children (experimental).  Only meaningful at kms level 3. */
 int xg_display_ext_level(void);
+/* A1/A2 (HP): HDMI/DP audio, compat.linuxkpi.i915_xegfx_audio (NVRAM xegfx-disp-audio): 0 off (unchanged), 1 power
+ * the display audio codec for the HDA link (AUDIO_PLAYBACK well, AUD_FREQ_CNTRL, AUD_PIN_BUF_CTL, codec wake),
+ * 2 also commit the X1 external output with audio from its EDID and program the hardware ELD buffer.  kms level 3. */
+int xg_display_audio_level(void);
+/* A1: re-apply the codec power registers (and the X1 hardware ELD) after an S0ix resume; no-op when level 0 */
+void xg_display_audio_resume(void);
+/* HP S0ix (patch 45): drop the boot-long AUDIO_PLAYBACK wakeref (it keeps PW_2 on) for system sleep; resume re-takes it */
+void xg_display_audio_suspend(void);
 void xg_display_kms_dump(struct intel_display *display);
 void xg_display_kms_check(struct intel_display *display);
 /* J1: whether pipe A is joined with pipe B, pipe B's PLANE_SURF minus pipe A's, and a generation counter */
@@ -108,7 +116,7 @@ int xg_display_kms_colour(const struct xg_pipe_colour *c, unsigned int *us_out);
  */
 #define XG_KMS_KAPI_FLAG_SCANOUT	(1U << 1)
 
-#define XG_KMS_SCANOUT_MAX		2U
+#define XG_KMS_SCANOUT_MAX		4U	/* X3/X4: + one KAPI scanout per extended display; == XG_SCANOUT_GGTT_MAX */
 #define XG_KMS_SCANOUT_MAX_WIDTH	5120U
 #define XG_KMS_SCANOUT_MAX_HEIGHT	2880U
 #define XG_KMS_SCANOUT_MAX_BYTES	(64ULL * 1024 * 1024)

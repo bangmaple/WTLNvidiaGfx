@@ -32,8 +32,32 @@ static unsigned long long xg_boot_abs;
 #define XG_TD_CRIT(td)	(*(xg_lck_spin_t **)((char *)(td) + sizeof(struct thread)))
 static xg_lck_grp_t *xg_lck_grp;
 
-/* thread shadows: open addressing on the XNU thread pointer, entries are never removed (see xg_thread_reap) */
-#define XG_TD_SLOTS 4096
+/* thread shadows: open addressing on the XNU thread pointer, entries are never removed (see XG_TD_BITS) */
+/*
+ * gpu-kernel-core18b: 65536 slots (was 4096).  A shadow is never freed: lock words hold td pointers
+ * (owner = curthread) and tdfind() rechecks a td after taking PROC_LOCK, so shadows must stay type-stable, as
+ * FreeBSD's UMA_ZONE_NOFREE thread zone is.  The next XNU thread at the same address finds and reuses it.  XNU's
+ * "threads" zone is ZC_SEQUESTER outside the data submap (xnu-12377 thread.c:266, zalloc.c:3781/6949): its VA is
+ * never returned, so shadows = distinct zone slots that ever ran FreeBSD-side code.  That grows with uptime up to
+ * the zone's peak size (<= thread_max, kern.num_threads = 40960 here), not the live thread count: 1674 of 4096
+ * after 3 h (load 0.41, a hot thread 9-10 probes from home: 213M lookups over 8 probes), and a zone peak over 4096
+ * slots would panic "table full".  65536 > thread_max keeps load <= 0.63 even if every slot of a full zone is
+ * touched, ~0.05 on this desktop (tools/tdchurn.py).  16 bytes a slot: 1 MB of BSS, mapped and wired at load.
+ */
+#define XG_TD_BITS 16
+#define XG_TD_SLOTS (1u << XG_TD_BITS)
+/*
+ * gpu-kernel-core17: the home slot is a 64-bit Fibonacci hash of the whole pointer (top XG_TD_BITS bits).  core16c used
+ * ((k >> 4) * 2654435761u) % 4096, i.e. only address bits 4..15.  XNU thread structs are 2744-byte elements of the
+ * "threads" zone, packed from page-aligned chunks, so bits 4..15 take at most 16 x (elements per chunk) <= 176 of the
+ * 4096 values: every shadow piled into a few clusters and a lookup walked them linearly (offline model of the exact
+ * hash, tools/tdsim.py: 4-54 probes per hit at 1000-3247 shadows, vs 1.1-2.9 with this hash).  xg_curthread() runs
+ * for every FreeBSD lock, unlock and cond_resched: 3 times per page in i915's shmem get_pages loop alone.
+ * xg_td_count / xg_td_long / xg_td_long_probes: shadows made, and lookups that needed more than 8 probes.
+ */
+volatile u_long xg_td_count, xg_td_long, xg_td_long_probes;
+volatile u_int xg_td_max_probes;	/* core18b: longest lookup seen, in probes */
+const u_int xg_td_slots = XG_TD_SLOTS;
 static struct { void *key; struct thread *td; } xg_td[XG_TD_SLOTS];
 static volatile u_int xg_td_lock;
 static lwpid_t xg_next_tid = 100000;
@@ -61,7 +85,7 @@ struct thread *
 xg_curthread(void)
 {
 	void *k = current_thread();
-	u_int h = (u_int)(((uintptr_t)k >> 4) * 2654435761u) % XG_TD_SLOTS;
+	u_int h = (u_int)(((uint64_t)(uintptr_t)k * 0x9E3779B97F4A7C15ull) >> (64 - XG_TD_BITS));
 	struct thread *td;
 	int en;
 
@@ -69,8 +93,16 @@ xg_curthread(void)
 	for (u_int i = 0; i < XG_TD_SLOTS; i++) {
 		u_int s = (h + i) % XG_TD_SLOTS;
 		void *sk = atomic_load_acq_ptr((volatile uintptr_t *)&xg_td[s].key) ? xg_td[s].key : NULL;
-		if (sk == k)
+		if (sk == k) {
+			if (i >= 8) {
+				atomic_add_64(&xg_td_long, 1);
+				atomic_add_64(&xg_td_long_probes, i + 1);
+			}
+			for (u_int m = xg_td_max_probes; i + 1 > m; m = xg_td_max_probes)
+				if (atomic_cmpset_int(&xg_td_max_probes, m, i + 1))
+					break;
 			return (xg_td[s].td);
+		}
 		if (sk == NULL)
 			break;
 	}
@@ -108,6 +140,7 @@ xg_curthread(void)
 	xg_spin_unlock(&xg_td_lock);
 	ml_set_interrupts_enabled(en);
 	xg_sched_td_register(td);	/* tid lookup (tdfind) and proc0's thread list */
+	atomic_add_64(&xg_td_count, 1);
 	return (td);
 }
 

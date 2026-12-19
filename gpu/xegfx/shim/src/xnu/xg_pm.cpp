@@ -8,6 +8,13 @@
  *   wake:  run i915's resume sequence, open the gate.
  * Boot argument xegfxpm=0 leaves the driver out of the power tree (behaviour before this file).
  *
+ * HP S0ix (xegfxpcipm=1, default off): on macOS the PCI function's D-state at system sleep belongs to IOPCIFamily,
+ * not to the driver.  S0ixStandby saw 00:02.0 in D0 at the Deep Idle sleep action although i915's suspend_late had
+ * asked for D3hot.  With the flag the GPU nub gets enablePCIPowerManagement(D3) from kIOMessageSystemWillSleep to
+ * kIOMessageSystemHasPoweredOn only, so IOPCIFamily itself writes D3hot when the IOPCIDevice powers down for the sleep
+ * (and D0 + its config restore before XeGfxResident's resume), as -s0ixwifipm does for the Wi-Fi function.  Outside
+ * system sleep (restart, shutdown, idle) PCI power management stays off, exactly as before.
+ *
  * v2 (after five hard boot freezes with v1, gone with xegfxpm=0):
  *   - the gate is lock-free while open: v1 took an IOLock on every xg* call, and those calls can come from contexts
  *     that must not block;
@@ -33,6 +40,7 @@ int xg_i915_pm_text(char *out, int max);
 struct drm_i915_private;
 struct drm_i915_private *xg_i915_dev(void);
 int xg_pm_enter(int block);
+extern int xg_pm_audio_release;	/* xg_i915_pm.c, patch 45 */
 void xg_pm_exit(void);
 }
 
@@ -40,6 +48,7 @@ void xg_pm_exit(void);
 
 static IOLock *gPmLock;
 static volatile SInt32 gPmClosed, gPmActive, gPmSysSleep;
+static int gPmPciPm;		/* xegfxpcipm=1 */
 static IOService *gPmDriver;
 static IOPCIDevice *gPmPci;
 static IONotifier *gPmSleepNotifier;
@@ -128,7 +137,7 @@ xg_pm_open(void)
 static void
 xg_pm_publish(const char *what)
 {
-	char b[256], t[200];
+	char b[320], t[256];
 
 	xg_i915_pm_text(t, sizeof(t));
 	snprintf(b, sizeof(b), "%s | %s", what, t);
@@ -153,8 +162,12 @@ xg_pm_set_power(unsigned long ordinal)
 			IOLog("XeGfx: pm: %d GPU calls still in flight after 3 s, suspending anyway\n", left);
 		int rc = xg_i915_pm_suspend();
 		xg_pm_publish(rc ? "suspend FAILED" : "suspended");
-		if (rc)
+		if (rc) {
+			/* i915 did not suspend: IOPCIFamily must not put the running device in D3hot under it */
+			if (gPmPciPm)
+				gPmPci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
 			xg_pm_open();	/* the device stayed up: let the clients run */
+		}
 	} else {
 		int rc = xg_i915_pm_resume();
 		xg_pm_publish(rc ? "resume FAILED" : "resumed");
@@ -170,10 +183,17 @@ xg_pm_sys_msg(void *, void *, UInt32 type, IOService *, void *, vm_size_t)
 	switch (type) {
 	case kIOMessageSystemWillSleep:
 		OSCompareAndSwap(0, 1, (volatile UInt32 *)&gPmSysSleep);
+		if (gPmPciPm && gPmPci)
+			gPmPci->enablePCIPowerManagement(kPCIPMCSPowerStateD3);
 		break;
 	case kIOMessageSystemWillPowerOn:
+		OSCompareAndSwap(1, 0, (volatile UInt32 *)&gPmSysSleep);
+		break;
 	case kIOMessageSystemHasPoweredOn:
 		OSCompareAndSwap(1, 0, (volatile UInt32 *)&gPmSysSleep);
+		/* after the wake (IOPCIFamily already wrote D0 and restored config): PCI PM off again until the next sleep */
+		if (gPmPciPm && gPmPci)
+			gPmPci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
 		break;
 	default:
 		break;
@@ -255,7 +275,8 @@ xg_pm_attach(thread_call_param_t, thread_call_param_t)
 	gPmPci->joinPMtree(gPmDriver);
 	gPmDriver->registerPowerDriver(gPmDriver, gPmStates, 2);
 	gPmDriver->changePowerStateTo(1);
-	xg_pm_publish("attached under the GPU IOPCIDevice");
+	xg_pm_publish(gPmPciPm ? (xg_pm_audio_release ? "attached under the GPU IOPCIDevice, xegfxpcipm=3 (D3hot + audio PW_2 released at sleep)"
+	    : "attached under the GPU IOPCIDevice, xegfxpcipm=1 (IOPCIFamily D3hot at sleep)") : "attached under the GPU IOPCIDevice");
 }
 
 /* from XeGfxResident::start */
@@ -268,6 +289,10 @@ xg_pm_init(IOService *resident)
 		IOLog("XeGfx: pm: off (boot argument xegfxpm=0)\n");
 		return;
 	}
+	if (!PE_parse_boot_argn("xegfxpcipm", &gPmPciPm, sizeof(gPmPciPm)))
+		gPmPciPm = 0;
+	xg_pm_audio_release = (gPmPciPm & 2) != 0;	/* patch 45: xegfxpcipm=3 = PCI PM + audio wakeref released for sleep */
+	gPmPciPm &= 1;
 	gPmStartAbs = mach_absolute_time();
 	gPmLock = IOLockAlloc();
 	gPmDriver = resident;

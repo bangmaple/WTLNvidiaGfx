@@ -2,7 +2,7 @@
 # Splits out/undefined.txt into symbols the macOS kernel already exports (with the bundle that exports them) and the
 # ones XeGfx must implement itself. Uses Bash's kcabi reader on the boot kernel collection.
 import os, sys
-sys.path.insert(0, os.path.expanduser("~/src/kcabi"))
+sys.path.insert(0, os.path.expanduser(os.environ.get("XEGFX_KCABI", "~/src/kcabi")))
 import kcfile, linkcheck
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 kc = kcfile.KC("/System/Library/KernelCollections/BootKernelExtensions.kc")

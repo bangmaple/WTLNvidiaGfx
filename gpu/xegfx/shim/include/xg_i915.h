@@ -19,6 +19,14 @@ struct xg_i915_state {
 	unsigned int	guc_ver;	/* major << 16 | minor << 8 | patch of the loaded image */
 	int		engines;	/* uabi engines */
 	int		render_minor;	/* -1 without a render node */
+	/* XeGfx M1 (Fromnowon 0030): GT 1 (media), -1 when it was not brought up */
+	int		media_guc_status;
+	int		media_huc_status;
+	int		media_gsc_status;
+	int		media_guc_submission;
+	int		media_huc_auth;	/* bit 0: clear media (GuC), bit 1: PXP (GSC) */
+	int		media_gt_error;	/* XeGfx M1 fallback: errno of a GT1 bring-up that failed and was dropped, 0 if none */
+	unsigned int	media_guc_load_status;	/* GUC_STATUS of GT1's failed GuC load, 0 if none */
 };
 
 struct xg_i915_exec {
@@ -48,6 +56,31 @@ void xg_i915_map_init(void);
 int xg_i915_store(struct xg_i915_store *sd, int timeout_ms);
 /* keep i915 off the GGTT range the boot surface scans out of (Hybrid, display disabled); 0 or a negative errno */
 int xg_i915_reserve_bootfb(unsigned long long offset, unsigned long long size);
+/* 1 when every uabi engine is idle, 0 busy, -ENODEV without an i915 device; does not sleep */
+int xg_i915_idle(void);
+int xg_i915_gt_text(char *out, int max);
+int xg_i915_gt_act_mhz(void);
+int xg_i915_gt_min_mhz(int set_mhz);
+int xg_i915_gt_max_mhz(void);
+void *xg_i915_flip_snapshot(void);
+int xg_i915_flip_snap_wait(void *snap, unsigned int timeout_ms, unsigned int *fences);
+void xg_i915_flip_snap_free(void *snap);
+#define XG_FLIP_MAX_SLOTS	8
+/* zero-copy scanout: reserve GGTT slots, then point one slot's PTEs at a frame's physical pages; 0 or -errno */
+int xg_flip_init(unsigned long long surface_bytes, unsigned int slots, unsigned long long *ggtt_out,
+    unsigned int *count_out);
+/* §37.14: every 4 KiB page of a GEM object the plugin pinned for scanout (XG_DRM_IOCTL_BO_SCANOUT), by its token */
+int xg_scanout_bo_phys(unsigned int token, unsigned long long *phys, unsigned int cap, unsigned int *npages,
+    unsigned long long *bytes);
+int xg_flip_map(unsigned int slot, unsigned long long surface_bytes, const unsigned long long *phys,
+    unsigned int npages);
+int xg_flip_unmap(unsigned int slot, unsigned long long surface_bytes);
+
+/* M3d core scanout: own GGTT slots for KAPI-allocated, physically contiguous buffers.  Both return 0 or -errno;
+ * unmap is idempotent for an offset that is no longer mapped. */
+#define XG_SCANOUT_GGTT_MAX	2
+int xg_scanout_ggtt_map(unsigned long long size, unsigned long long pa, unsigned long long *ggtt_out);
+int xg_scanout_ggtt_unmap(unsigned long long ggtt_offset, unsigned long long size);
 
 #ifdef __cplusplus
 }

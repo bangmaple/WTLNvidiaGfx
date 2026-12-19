@@ -3,7 +3,7 @@
 # also exports. The static link binds the kext's own callers to its own copy, so an XNU-side caller silently gets the
 # FreeBSD/Linux function of the same name (I-094: sysctl_register_oid).
 import os, re, subprocess, sys
-sys.path.insert(0, os.path.expanduser("~/src/kcabi"))
+sys.path.insert(0, os.path.expanduser(os.environ.get("XEGFX_KCABI", "~/src/kcabi")))
 from kcfile import KC  # noqa: E402
 from linkcheck import DEFAULT_KC, exe_of, exported  # noqa: E402
 

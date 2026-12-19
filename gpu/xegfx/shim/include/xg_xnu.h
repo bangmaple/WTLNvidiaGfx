@@ -35,10 +35,21 @@ extern int ml_at_interrupt_context(void);
 
 /* interrupts-off watchdog slots (xg_kern.c); the kext's checker panics on one held too long (I-116) */
 #define XG_IRQOFF_CPUS	64
-struct xg_irqoff { volatile unsigned long long t0; volatile unsigned long pc; volatile int what; };
+struct xg_irqoff {
+	volatile unsigned long long t0; volatile unsigned long pc; volatile int what;
+	/* §37.15: the 11-03 13:46 hang named a CPU in a spin section that never answered the NMI after it.  The rest
+	 * names what each CPU waits on: its thread and callers, the spin mutex it is waiting for and that lock's owner,
+	 * and an MMIO read still in flight (a read the GPU never completes stalls the CPU even for an NMI). */
+	volatile void *td; volatile unsigned long caller[3];
+	volatile const char *lock; volatile unsigned long owner;
+	volatile unsigned long long mmio_t0; volatile unsigned long mmio_addr; volatile int mmio_who;	/* 1 i915 readl/readq, 2 accel */
+};
 extern struct xg_irqoff xg_irqoff[XG_IRQOFF_CPUS];
 void xg_irqoff_mark(int what, const void *pc);
 void xg_irqoff_clear(void);
+void xg_mmio_begin(const volatile void *addr);
+void xg_mmio_begin_who(const volatile void *addr, int who);
+void xg_mmio_end(void);
 extern void IODelay(unsigned int microseconds);
 extern void IOSleep(unsigned int milliseconds);
 extern void *IOMalloc(unsigned long size);

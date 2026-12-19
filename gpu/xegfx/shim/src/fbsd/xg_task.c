@@ -338,8 +338,25 @@ _callout_stop_safe(struct callout *c, int flags)
 	if (XG_CALL(c) == NULL)
 		return (0);
 	thread_call_cancel(XG_CALL(c));
-	if (flags & CS_DRAIN)
-		while (atomic_load_acq_int((volatile u_int *)&c->c_cpu) != 0)
-			pause_sbt("cdrain", SBT_1MS, 0, 0);
+	if (flags & CS_DRAIN) {
+		/*
+		 * HP: with preemption off (an RCU reader, i.e. every irq_work function, or a spinlock holder) a drain must
+		 * spin as Linux del_timer_sync does; blocking there panics (thread_invoke: preemption_level 1, from
+		 * irq_i915_sw_fence_work -> timer_shutdown_sync while the fence timer was running on another CPU).
+		 * The running callout is a thread call on another thread, so it finishes on another CPU; bounded so a
+		 * stuck callout cannot wedge this CPU.
+		 */
+		if (curthread->td_critnest != 0) {
+			uint64_t end = mach_absolute_time(), lim;
+
+			nanoseconds_to_absolutetime(100ULL * 1000 * 1000, &lim);
+			end += lim;
+			while (atomic_load_acq_int((volatile u_int *)&c->c_cpu) != 0 && mach_absolute_time() < end)
+				cpu_spinwait();
+		} else {
+			while (atomic_load_acq_int((volatile u_int *)&c->c_cpu) != 0)
+				pause_sbt("cdrain", SBT_1MS, 0, 0);
+		}
+	}
 	return (was);
 }

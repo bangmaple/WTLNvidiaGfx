@@ -12,6 +12,7 @@
 #include <sys/proc.h>
 extern "C" int xg_printf(const char *, ...) __attribute__((__format__(__printf__, 1, 2)));
 static SInt32 xg_vm_hold_logs;
+extern "C" volatile unsigned long long xg_uhold_t_prepare, xg_uhold_t_physseg;	/* §37.17, xg_vm.c */
 
 /* osfmk/i386/pmap.h: the bounds of XNU's direct map; exported by the kernel but not declared in the SDK */
 
@@ -28,6 +29,7 @@ xg_vm_cacheopt(int cache)
 	case XG_VM_CACHE_WB:
 		return kIOMapCopybackCache;
 	case XG_VM_CACHE_WC:
+	case XG_VM_CACHE_WC_RAM:
 		return kIOMapWriteCombineCache;
 	case XG_VM_CACHE_UC:
 		return kIOMapInhibitCache;
@@ -138,8 +140,14 @@ xg_vm_map_ranges(task_t task, const unsigned long long *pa, const unsigned long 
 		r[i].length = len[i];
 		size += len[i];
 	}
+	/*
+	 * XeGfx M1: XNU builds a physical descriptor's device pager with the descriptor's cache mode (options bits 28-30,
+	 * kIOMemoryBufferCacheMask, XNU-private), defaulting to IODefaultCacheBits(pa): copyback for RAM. The kIOMap*
+	 * cache option below only reaches virtual descriptors (IOMemoryDescriptor.cpp memoryReferenceCreate/Map), so a WC
+	 * request for RAM came out write-back. XG_VM_CACHE_WC_RAM puts kIOWriteCombineCache into the descriptor as well.
+	 */
 	md = IOMemoryDescriptor::withAddressRanges(r, n, kIODirectionInOut | kIOMemoryTypePhysical64 |
-	    kIOMemoryMapperNone, nullptr);
+	    kIOMemoryMapperNone | (cache == XG_VM_CACHE_WC_RAM ? ((IOOptionBits)kIOWriteCombineCache << 28) : 0), nullptr);
 	IOFree(r, n * sizeof(*r));
 	if (md == nullptr)
 		return nullptr;
@@ -258,11 +266,15 @@ xg_vm_x_hold_user(unsigned long long uaddr, unsigned int npages, int writable, u
 
 	if (task == kernel_task || npages == 0 || (uaddr & PAGE_MASK) != 0)
 		return nullptr;
+	const uint64_t t0 = mach_absolute_time();	/* §37.17: debug.xegfx_uhold */
 	md = IOMemoryDescriptor::withAddressRange(uaddr, (mach_vm_size_t)npages * PAGE_SIZE,
 	    writable ? kIODirectionInOut : kIODirectionOut, task);
 	if (md == nullptr)
 		return nullptr;
-	if ((ret = md->prepare()) != kIOReturnSuccess) {
+	ret = md->prepare();
+	const uint64_t t1 = mach_absolute_time();
+	OSAddAtomic64((SInt64)(t1 - t0), (volatile SInt64 *)&xg_uhold_t_prepare);
+	if (ret != kIOReturnSuccess) {
 		/* N-283: WindowServer's execbuffer gets EFAULT; this says whether wiring the range is what fails */
 		if (OSIncrementAtomic(&xg_vm_hold_logs) < 8)
 			xg_printf("xegfx: userptr hold: prepare 0x%x for 0x%llx + %u pages (pid %d)\n", ret, uaddr, npages,
@@ -280,6 +292,7 @@ xg_vm_x_hold_user(unsigned long long uaddr, unsigned int npages, int writable, u
 			return nullptr;
 		}
 	}
+	OSAddAtomic64((SInt64)(mach_absolute_time() - t1), (volatile SInt64 *)&xg_uhold_t_physseg);
 	if ((xm = (xg_vm_xmem_t)IOMallocZero(sizeof(*xm))) == nullptr) {
 		md->complete();
 		md->release();
@@ -315,8 +328,99 @@ xg_vm_x_memsize(void)
 	return max_mem;
 }
 
+/*
+ * XeGfx M1 (hp-gt1fix2): the cache mode of the physical pages behind a kernel mapping, page by page. A device pager
+ * object with more than one physical run is entered page by page, and xnu-12377's pmap_enter_object_options_check
+ * passes flags 0 there: the PTE takes the page's own attribute (pmap_phys_attributes), never the object's WIMG, so a
+ * WC descriptor only works for a single physically contiguous run (ring 130 ns, CT/LRC 0-1 ns on 2026-12-15 02:58).
+ * IOSetProcessorCacheMode -> IOMapPages -> pmap_set_cache_attributes() sets that attribute (all PV-tracked mappings
+ * follow, the page is flushed when it becomes uncached) and re-enters the PTE. wc 0 puts copyback back; that MUST
+ * happen before the pages are freed. Every page must be resident in the mapping (the caller touches them first).
+ * Returns the number of pages that failed.
+ */
+extern "C" int
+xg_vm_x_cachemode(void *va, unsigned long long len, int wc)
+{
+	int bad = 0;
+
+	for (unsigned long long o = 0; o < len; o += PAGE_SIZE)
+		if (IOSetProcessorCacheMode(kernel_task, (IOVirtualAddress)va + o, PAGE_SIZE,
+		    wc ? kIOWriteCombineCache : kIOCopybackCache) != kIOReturnSuccess)
+			bad++;
+	return bad;
+}
+
 extern "C" void
 xg_vm_x_flush(void *va, unsigned long long len)
 {
 	IOFlushProcessorCache(kernel_task, (IOVirtualAddress)va, (IOByteCount)len);
+}
+
+/* §37.17: IOSurface memory descriptors for an import by surface (xg_i915_map.c); see xg_vm_xnu.h */
+extern "C" void
+xg_md_retain(void *md)
+{
+	if (md != nullptr)
+		((IOMemoryDescriptor *)md)->retain();
+}
+
+extern "C" void
+xg_md_drop(void *md, int prepared)
+{
+	IOMemoryDescriptor *m = (IOMemoryDescriptor *)md;
+
+	if (m == nullptr)
+		return;
+	if (prepared)
+		m->complete();
+	m->release();
+}
+
+extern "C" unsigned long long
+xg_md_length(void *md)
+{
+	return md != nullptr ? (unsigned long long)((IOMemoryDescriptor *)md)->getLength() : 0;
+}
+
+extern "C" int
+xg_md_prepare_ranges(void *md, unsigned long long size, unsigned long long *pa, unsigned long long *len,
+    unsigned int cap, unsigned int *np)
+{
+	IOMemoryDescriptor *m = (IOMemoryDescriptor *)md;
+	unsigned long long off = 0;
+	unsigned int n = 0;
+
+	*np = 0;
+	if (m == nullptr || size == 0 || cap == 0 || m->prepare() != kIOReturnSuccess)
+		return -1;
+	while (off < size) {
+		IOByteCount seg = 0;
+		addr64_t p = m->getPhysicalSegment((IOByteCount)off, &seg, kIOMemoryMapperNone);
+
+		if (p == 0 || seg == 0)
+			break;
+		if (seg > size - off)
+			seg = (IOByteCount)(size - off);
+		if (n > 0 && pa[n - 1] + len[n - 1] == p)
+			len[n - 1] += seg;
+		else {
+			if (n == cap)
+				break;
+			pa[n] = p;
+			len[n++] = seg;
+		}
+		off += seg;
+	}
+	if (off < size) {
+		m->complete();
+		return -1;
+	}
+	*np = n;
+	return 0;
+}
+
+extern "C" void *
+xg_current_task(void)
+{
+	return (void *)current_task();
 }

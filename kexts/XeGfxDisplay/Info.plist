@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key><string>English</string>
+	<key>CFBundleExecutable</key><string>XeGfxDisplay</string>
+	<key>CFBundleIdentifier</key><string>org.watchthelight.XeGfxDisplay</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleName</key><string>XeGfxDisplay</string>
+	<key>CFBundlePackageType</key><string>KEXT</string>
+	<key>CFBundleShortVersionString</key><string>0.5</string>
+	<key>CFBundleVersion</key><string>0.5</string>
+	<key>OSBundleRequired</key><string>Root</string>
+	<key>OSBundleLibraries</key>
+	<dict>
+		<key>com.apple.iokit.IOGraphicsFamily</key><string>1.1</string>
+		<key>com.apple.iokit.IOPCIFamily</key><string>1.1</string>
+		<key>com.apple.kpi.bsd</key><string>8.0</string>
+		<key>com.apple.kpi.iokit</key><string>8.0</string>
+		<key>com.apple.kpi.libkern</key><string>8.0</string>
+		<key>com.apple.kpi.mach</key><string>8.0</string>
+	</dict>
+	<key>IOKitPersonalities</key>
+	<dict>
+
+		<!-- ============================================================
+		     The framebuffer itself.  Provider is the bare IOService nub
+		     that XeGfx.kext publishes after its display overlay runs.
+		     M1b publishes one nub per GPU with
+		         xegfx-display-level / vbt-bdb-blocks / vbt-child-devices
+		     M2c grows it to one nub per connector carrying
+		         fb-index / xegfx-kms-kapi / xegfx-timing.
+		     IOProviderClass must be the exact class name the core
+		     publishes (XeGfxDisplayNub), not a guessed one.
+
+		     M2b probe() declines unless boot-args contain -xedisp=1
+		     (or xedisp=1), so installing the kext alone changes nothing.
+
+		     Probe score is irrelevant across providers, but keep it high
+		     so a future second nub vendor cannot win by accident.
+		     ============================================================ -->
+		<key>XeGfxFramebuffer</key>
+		<dict>
+			<key>CFBundleIdentifier</key><string>org.watchthelight.XeGfxDisplay</string>
+			<!-- Must contain "Intel": CoreDisplay keys IOPresentment off the class name (see XeGfxDisplay.h). -->
+			<key>IOClass</key><string>XeGfxIntelKMSFramebuffer</string>
+			<key>IOProviderClass</key><string>XeGfxDisplayNub</string>
+			<key>IOProbeScore</key><integer>10000</integer>
+		</dict>
+
+		<!-- ============================================================
+		     The retire stub: claims the Intel display PCI device in the
+		     IOFramebuffer category so the placeholder XeGfxIntelFB
+		     (org.watchthelight.XeGfxIntelFB, score 20001) does not also
+		     publish a framebuffer for the same BAR.
+
+		     It is a SEPARATE IOClass (XeGfxFBClaim) that never becomes an
+		     IOFramebuffer; it only holds the match while the real driver
+		     is on.  Identical in purpose to NVRMFBClaim.
+
+		     SCORES, measured from the installed personalities:
+		       IGPUConsoleRange   65000   must run first, stay below it
+		       XeGfxIntelFB       20001   the placeholder we retire
+		       IONDRVFramebuffer  20000   Apple's fallback
+		     so 20100 sits between the placeholder and IGPUConsoleRange.
+
+		     probe() declines unless -xedisp=1, so with the switch off the
+		     placeholder keeps the display exactly as it does today.
+		     M2b: even with -xedisp=1, start() declines until M3 - the
+		     class exists so this personality never points at a missing
+		     IOClass, not to take the bus over yet.
+		     ============================================================ -->
+		<key>XeGfxFBClaim</key>
+		<dict>
+			<key>CFBundleIdentifier</key><string>org.watchthelight.XeGfxDisplay</string>
+			<key>IOClass</key><string>XeGfxFBClaim</string>
+			<key>IOProviderClass</key><string>IOPCIDevice</string>
+			<key>IONameMatch</key><string>display</string>
+			<key>IOPCIMatch</key><string>0x7d518086 0x7d678086 0x7d418086 0x7dd18086</string>
+			<key>IOProbeScore</key><integer>20100</integer>
+			<key>IOMatchCategory</key><string>IOFramebuffer</string>
+		</dict>
+
+	</dict>
+</dict>
+</plist>

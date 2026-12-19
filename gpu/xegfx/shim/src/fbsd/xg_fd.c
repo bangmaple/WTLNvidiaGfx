@@ -459,7 +459,13 @@ fgetown(struct sigio **sigiop)
 int
 priv_check(struct thread *td, int priv)
 {
-	/* every privilege is the superuser's; XNU decides who that is */
+	/*
+	 * every privilege is the superuser's; XNU decides who that is.  One exception: WindowServer may raise its GPU
+	 * context priority (i915 asks CAP_SYS_NICE above the default), so the GuC runs its composites ahead of the apps'
+	 * work.  At the default priority any app's long batch starved the compositor past the flip's 100 ms bound (§32.16).
+	 */
+	if (priv == PRIV_SCHED_SETPRIORITY && xg_fd_xnu_is_compositor())
+		return (0);
 	return (xg_fd_xnu_issuser() ? 0 : EPERM);
 }
 
@@ -484,6 +490,7 @@ struct xg_fd_cdev {
 	LIST_ENTRY(xg_fd_cdev) xc_all;
 };
 static struct xg_fd_cdev *xg_fd_slots[XG_FD_NCDEV];
+static int xg_fd_render_slot = -1;
 static LIST_HEAD(, xg_fd_cdev) xg_fd_names = LIST_HEAD_INITIALIZER(xg_fd_names);
 
 static void
@@ -698,6 +705,11 @@ make_dev_alias_p(int flags, struct cdev **cdev, struct cdev *pdev, const char *f
 	dev->si_flags |= SI_CHILD;
 	LIST_INSERT_HEAD(&pdev->si_children, dev, si_siblings);
 	dev_unlock();
+	if (strncmp(dev->si_name, "dri/renderD", 11) == 0) {
+		xg_fd_lock();
+		xg_fd_render_slot = xc->xc_slot;
+		xg_fd_unlock();
+	}
 	*cdev = dev;
 	return (0);
 }
@@ -907,6 +919,32 @@ xg_fd_inst_recycle(void)
 		xi->xi_cdev = NULL;
 		xg_fd_inst_recycled++;
 	}
+}
+
+int
+xg_fd_find_render_slot(void)
+{
+	int slot, found = -1;
+
+	xg_fd_lock();
+	if (xg_fd_render_slot >= 0 && xg_fd_render_slot < XG_FD_NCDEV) {
+		struct xg_fd_cdev *xc = xg_fd_slots[xg_fd_render_slot];
+		if (xc != NULL && !xc->xc_gone)
+			found = xg_fd_render_slot;
+	}
+	if (found < 0) {
+		for (slot = 0; slot < XG_FD_NCDEV; slot++) {
+			struct xg_fd_cdev *xc = xg_fd_slots[slot];
+			if (xc != NULL && !xc->xc_gone &&
+			    (strncmp(xc->xc_cdev.si_name, "dri/renderD", 11) == 0 ||
+			     strncmp(xc->xc_cdev.si_name, "drm/128", 7) == 0)) {
+				found = slot;
+				break;
+			}
+		}
+	}
+	xg_fd_unlock();
+	return (found);
 }
 
 int
@@ -1181,8 +1219,11 @@ xg_fd_dev_ioctl(int inst, unsigned long cmd, void *data, int fflags)
 
 	if (xg_fd_inst_fget(inst, &fp) != 0)
 		return (ENXIO);
-	/* group 'N', plus DRM_IOCTL_GET_PCIINFO ('d' 0x15), which drm-kmod declares but does not implement */
-	if ((IOCGROUP(cmd) == 'N' || (IOCGROUP(cmd) == 'd' && (cmd & 0xff) == 0x15)) && xg_fd_map_ioctl != NULL &&
+	/* group 'N', plus DRM_IOCTL_GET_PCIINFO ('d' 0x15), which drm-kmod declares but does not implement, and
+	 * DRM_IOCTL_I915_GEM_USERPTR ('d' 0x73, 24 bytes): §37.17, a userptr the plugin announced as an IOSurface is made of
+	 * the surface's own memory (xg_i915_map.c); any other goes on to i915 */
+	if ((IOCGROUP(cmd) == 'N' || (IOCGROUP(cmd) == 'd' && (cmd & 0xff) == 0x15) ||
+	    (IOCGROUP(cmd) == 'd' && (cmd & 0xff) == 0x73 && IOCPARM_LEN(cmd) == 24)) && xg_fd_map_ioctl != NULL &&
 	    fp->f_ops == &linuxfileops) {
 		error = xg_fd_map_ioctl(fp->f_data, fp, cmd, data);
 		if (error != ENOTTY) {

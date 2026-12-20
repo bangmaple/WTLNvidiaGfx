@@ -27,6 +27,7 @@
 #include "intel_display_types.h"	/* 54: TC ports */
 #include "intel_display.h"
 #include "intel_display_power.h"
+#include "intel_display_power_well.h"	/* core19c: debug.xegfx_dc power well names */
 #include "intel_tc.h"
 #include "intel_cx0_phy_regs.h"
 
@@ -269,6 +270,101 @@ xg_pm_late_probe(struct drm_i915_private *i915, struct pci_dev *pdev)
 		xg_pm_tr.late_dc = intel_uncore_read_fw(&i915->uncore, DC_STATE_EN);
 		xg_pm_tr.late_pw2 = intel_uncore_read_fw(&i915->uncore, _MMIO(0x45404));
 	}
+}
+
+/*
+ * core19c: debug.xegfx_dc.  The i915_dmc_info debugfs file plus what Linux reads for DC states: DC_STATE_EN (the state
+ * the DMC is allowed to enter right now), the driver's allowed/target mask, and every power well with its use count and
+ * hardware state.  Read-only.  Nothing is touched unless the device is in D0 (PMCSR & 3 == 0, read from config space,
+ * which is safe in D3); the caller holds xg_pm_enter(0), so a system suspend cannot start under the reads.
+ */
+int xg_dmc_text(struct intel_display *display, char *out, int max);	/* intel_dmc.c overlay */
+
+static const char *
+xg_dc_name(u32 en)
+{
+	switch (en & 0x3) {
+	case 0:	return ("none");
+	case 1:	return ("DC5");
+	case 2:	return ("DC6");
+	default: return ("?");
+	}
+}
+
+/* PMCSR power state of the GPU from config space (safe in D3): 0 = D0, -1 = unknown/no device. */
+static int
+xg_i915_pci_dstate(struct pci_dev *pdev)
+{
+	u16 pmcsr = 0xffff;
+	u8 pm = 0, id = 0;
+	int guard;
+
+	pci_read_config_byte(pdev, 0x34, &pm);
+	for (guard = 0; pm >= 0x40 && guard < 48; guard++) {
+		pci_read_config_byte(pdev, pm, &id);
+		if (id == 0x01) {
+			pci_read_config_word(pdev, pm + 4, &pmcsr);
+			return (pmcsr & 3);
+		}
+		pci_read_config_byte(pdev, pm + 1, &pm);
+	}
+	return (-1);
+}
+
+/* core19c: 1 when the GPU is in D0 (display registers readable); the PSR flush hook uses it. */
+int xg_i915_is_d0(void);
+int
+xg_i915_is_d0(void)
+{
+	struct pci_dev *pdev = NULL;
+
+	if (xg_pm_find(&pdev) == NULL || pdev == NULL)
+		return (0);
+	return (xg_i915_pci_dstate(pdev) == 0);
+}
+
+int
+xg_i915_dc_text(char *out, int max)
+{
+	struct pci_dev *pdev = NULL;
+	struct drm_i915_private *i915 = xg_pm_find(&pdev);
+	struct intel_display *display;
+	struct i915_power_domains *pd;
+	u32 en;
+	int i, n = 0, ds;
+
+#define XGP(...) do { if (n < max - 1) { n += snprintf(out + n, max - n, __VA_ARGS__); if (n > max - 1) n = max - 1; } } while (0)
+	if (i915 == NULL || pdev == NULL || max < 2)
+		return (-ENODEV);
+	out[0] = 0;
+	display = &i915->display;
+	pd = &display->power.domains;
+	ds = xg_i915_pci_dstate(pdev);
+	if (ds != 0) {
+		XGP("dc: not read, device is in D%d; try again when the display is awake\n", ds);
+		return (n);
+	}
+	en = intel_uncore_read_fw(&i915->uncore, DC_STATE_EN);
+	XGP("dc: DC_STATE_EN 0x%08x (upto %s%s%s) allowed 0x%x (upto %s%s%s) target 0x%x dc_state 0x%x\n", en,
+	    xg_dc_name(en), (en & DC_STATE_EN_DC3CO) ? " +DC3CO" : "", (en & DC_STATE_EN_DC9) ? " +DC9" : "",
+	    pd->allowed_dc_mask, xg_dc_name(pd->allowed_dc_mask), (pd->allowed_dc_mask & DC_STATE_EN_DC3CO) ? " +DC3CO" : "",
+	    (pd->allowed_dc_mask & DC_STATE_EN_DC9) ? " +DC9" : "", pd->target_dc_state, pd->dc_state);
+	if (n < max - 1) {
+		int r = xg_dmc_text(display, out + n, max - n);
+
+		if (r > 0)
+			n += r;
+	}
+	mutex_lock(&pd->lock);
+	for (i = 0; i < pd->power_well_count; i++) {
+		struct i915_power_well *pw = &pd->power_wells[i];
+
+		XGP("pw: %-24s refs %d hw %s\n", intel_power_well_name(pw), intel_power_well_refcount(pw),
+		    intel_power_well_is_enabled(display, pw) ? "on" : "off");
+	}
+	mutex_unlock(&pd->lock);
+#undef XGP
+	return (n);
 }
 
 int

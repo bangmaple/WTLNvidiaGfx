@@ -4960,3 +4960,97 @@ xg_display_psr_param(int set)
 		gXgKmsDisplay->params.enable_psr = set;
 	return (gXgKmsDisplay->params.enable_psr < 0 ? 0 : gXgKmsDisplay->params.enable_psr);
 }
+
+/*
+ * core19c: PSR1 frontbuffer hook and status.
+ *
+ * Linux (intel_psr.c DOC, intel_psr_invalidate/intel_psr_flush) leans on the hardware for plane flips: any write to a
+ * plane/pipe/cursor register (PLANE_SURF, CUR_BASE/CUR_POS; i915 never sets PIPE_MISC[21] PSR_MASK_PIPE_REG_WRITE or
+ * CHICKEN_PIPESL_1[11] SKL_PSR_MASK_PLANE_FLIP) exits PSR1 and the hardware re-enters it after idle frames.  Memory
+ * writes are NOT tracked (EDP_PSR_DEBUG masks MEMUP), so i915 calls intel_psr_invalidate()/intel_psr_flush() with a
+ * non-flip origin, and the flush ends in psr_force_hw_tracking_exit() (CURSURFLIVE = 0) plus psr.work, which re-arms PSR.
+ * The accel's zero-copy flips and the cursor are register writes (tracked).  Its CPU-copy path into the scanout buffer
+ * is a memory write that, for an unchanged PLANE_SURF, never touches a register: that is the one place the display has
+ * to be told.  The accel calls the "xgPsrFlush" platform function after such a copy; it is ORIGIN_DIRTYFB for the pipe.
+ * Cheap and a no-op while PSR is off (the default).
+ */
+#include "intel_psr.h"
+#include "intel_psr_regs.h"
+#include "intel_frontbuffer.h"
+
+int xg_i915_is_d0(void);			/* xg_i915_pm.c: PMCSR says D0 */
+static unsigned long long gXgPsrFlushes;	/* flushes that reached intel_psr_flush */
+static unsigned long long gXgPsrFlushNoop;	/* flushes dropped: not adopted, PSR off, or GPU not in D0 */
+
+int xg_display_psr_flush(unsigned int pipe);
+int
+xg_display_psr_flush(unsigned int pipe)
+{
+	struct intel_display *display = gXgKmsDisplay;
+
+	if (display == NULL || pipe >= 4 || display->params.enable_psr <= 0 || !xg_i915_is_d0()) {
+		gXgPsrFlushNoop++;
+		return (0);
+	}
+	intel_psr_flush(display, INTEL_FRONTBUFFER_ALL_MASK(pipe), ORIGIN_DIRTYFB);
+	gXgPsrFlushes++;
+	return (0);
+}
+
+static const char *
+xg_psr1_state(u32 st)
+{
+	static const char *const n[8] = { "IDLE", "SRDONACK", "SRDENT", "BUFOFF", "BUFON", "AUXACK", "SRDOFFACK", "?7" };
+
+	return (n[(st & EDP_PSR_STATUS_STATE_MASK) >> 29]);
+}
+
+/* debug.xegfx_psr_info text.  The caller holds xg_pm_enter(0); registers are read only in D0 (like intel_psr_status). */
+int xg_display_psr_text(char *out, int max);
+int
+xg_display_psr_text(char *out, int max)
+{
+	struct intel_display *display = gXgKmsDisplay;
+	struct intel_encoder *encoder;
+	int n = 0, d0, found = 0;
+
+#define XGP(...) do { if (n < max - 1) { n += snprintf(out + n, max - n, __VA_ARGS__); if (n > max - 1) n = max - 1; } } while (0)
+	if (max < 2)
+		return (-ENOSPC);
+	out[0] = 0;
+	if (display == NULL)
+		return (-ENODEV);
+	d0 = xg_i915_is_d0();
+	XGP("psr: enable_psr %d (0 off, 1 PSR1 only, 2 PSR2 allowed; applies at the next modeset) flush hook %llu calls, %llu ignored%s\n",
+	    display->params.enable_psr, gXgPsrFlushes, gXgPsrFlushNoop, d0 ? "" : "; device not in D0: registers not read");
+	for_each_intel_encoder_with_psr(display->drm, encoder) {
+		struct intel_dp *dp = enc_to_intel_dp(encoder);
+		struct intel_psr *psr = &dp->psr;
+		enum transcoder tr = psr->transcoder;
+
+		found++;
+		mutex_lock(&psr->lock);
+		XGP("%s: sink psr %d psr2 %d panel-replay %d source %d sink_not_reliable %d\n", encoder->base.name,
+		    psr->sink_support, psr->sink_psr2_support, psr->sink_panel_replay_support, psr->source_support,
+		    psr->sink_not_reliable);
+		XGP("%s: enabled %d active %d paused %d psr2 %d selective-fetch %d panel-replay %d pipe %c transcoder %s "
+		    "busy_frontbuffer_bits 0x%x\n", encoder->base.name, psr->enabled, psr->active, psr->paused,
+		    psr->sel_update_enabled, psr->psr2_sel_fetch_enabled, psr->panel_replay_enabled, pipe_name(psr->pipe),
+		    transcoder_name(tr), psr->busy_frontbuffer_bits);
+		if (psr->enabled && d0) {
+			u32 ctl = intel_de_read(display, EDP_PSR_CTL(display, tr));
+			u32 st = intel_de_read(display, EDP_PSR_STATUS(display, tr));
+
+			XGP("%s: EDP_PSR_CTL 0x%08x (%s) EDP_PSR_STATUS 0x%08x live %s (state %u) link %u perf-count %u\n",
+			    encoder->base.name, ctl, (ctl & EDP_PSR_ENABLE) ? "enabled" : "disabled", st,
+			    psr->sel_update_enabled ? "see PSR2_STATUS" : xg_psr1_state(st),
+			    (st & EDP_PSR_STATUS_STATE_MASK) >> 29, (st & EDP_PSR_STATUS_LINK_MASK) >> 26,
+			    intel_de_read(display, EDP_PSR_PERF_CNT(display, tr)) & EDP_PSR_PERF_CNT_MASK);
+		}
+		mutex_unlock(&psr->lock);
+	}
+	if (!found)
+		XGP("psr: no encoder with PSR support (no eDP sink PSR capability, or PSR source support off)\n");
+#undef XGP
+	return (n);
+}

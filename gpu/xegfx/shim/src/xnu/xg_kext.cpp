@@ -268,6 +268,8 @@ XeGfxResident::setPowerState(unsigned long ordinal, IOService *)
 /* "xgDrmIoctl" (minor, cmd, user arg, int *errno): DRM for WindowServer, through XeGfxAccel's user client */
 extern "C" int xg_display_kms_joiner_info(unsigned int *active, unsigned int *delta, unsigned int *gen);
 extern "C" int xg_display_psr_param(int set);
+extern "C" int xg_display_psr_flush(unsigned int pipe);	/* core19c */
+extern "C" int xg_display_psr_text(char *out, int max);	/* core19c */
 extern "C" int xg_fw_no_dmc;
 extern "C" int xg_display_audio_codec_wake(int enable);	/* hdmi-audio x3 */
 extern "C" int xg_display_kms_plane_layout(int want, int *cur);
@@ -316,6 +318,20 @@ XeGfxResident::callPlatformFunctionImpl(const OSSymbol *name, bool wait, void *p
 	if (name && name->isEqualTo("xgFlipInit") && p3 && p4) {
 		int err = xg_flip_init((unsigned long long)(uintptr_t)p1, (unsigned int)(uintptr_t)p2,
 		    (unsigned long long *)p3, (unsigned int *)p4);
+		return (err == 0 ? kIOReturnSuccess : kIOReturnError);
+	}
+	/* core19c "xgPsrFlush" (pipe): the accel changed the scanout memory of this pipe without a plane register write (CPU
+	 * copy over an unchanged PLANE_SURF).  PSR1 hardware tracking only sees register writes, so tell the PSR code
+	 * (intel_psr_flush, ORIGIN_DIRTYFB: CURSURFLIVE manual exit + re-arm).  No-op while PSR is off; refuses in D3/sleep. */
+	if (name && name->isEqualTo("xgPsrFlush")) {
+		int err;
+
+		if (!xg_pm_enter(0)) {
+			xg_pm_refused("xgPsrFlush");
+			return (kIOReturnNotReady);
+		}
+		err = xg_display_psr_flush((unsigned int)(uintptr_t)p1);
+		xg_pm_exit();
 		return (err == 0 ? kIOReturnSuccess : kIOReturnError);
 	}
 	/* X5: "xgX3Flip" (pipe, ggtt): the accel's zero-copy frame on an extended pipe, 0 = back to the scanout */
@@ -2100,7 +2116,54 @@ xegfx_psr_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 }
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_psr, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
     xegfx_psr_sysctl, "I", "PSR: 0 off (default), 1 PSR1, 2 PSR2; applies at the next modeset; unproven with the accel");
-static char xg_build_id[] = "core19b gpu-display-power-20261220 (core18c 0c2dcfcb + 68 mtl_dmc.bin embedded so DMC loads, debug.xegfx_psr gate, NVRAM xegfx-disp-psr / xegfx-disp-nodmc; 69 registers sysctl__debug_xegfx_psr)";
+/*
+ * core19c: debug.xegfx_dc, read-only text: DC_STATE_EN, allowed/target DC mask, DMC version and DC3->DC5 / DC3CO counters
+ * (mirrors Linux i915_dmc_info; display 14 has no DC6 counter), and every power well with its use count and hardware
+ * state.  Same gate as debug.xegfx_gt: refused during a system sleep, no MMIO unless the GPU is in D0.
+ */
+static int
+xegfx_dc_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	char b[2048];
+	int n;
+
+	if (!xg_pm_enter(0)) {
+		xg_pm_refused("debug.xegfx_dc");
+		return EAGAIN;
+	}
+	n = xg_i915_dc_text(b, sizeof(b));
+	xg_pm_exit();
+	if (n < 0)
+		return ENODEV;
+	if ((size_t)n >= sizeof(b))
+		n = sizeof(b) - 1;
+	return SYSCTL_OUT(req, b, n + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_dc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_dc_sysctl, "A",
+    "display DC states and DMC counters (read-only)");
+
+/* core19c: debug.xegfx_psr_info, read-only: PSR enable param, per-eDP software state, live PSR_STATUS, flush-hook counters */
+static int
+xegfx_psr_info_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	char b[1536];
+	int n;
+
+	if (!xg_pm_enter(0)) {
+		xg_pm_refused("debug.xegfx_psr_info");
+		return EAGAIN;
+	}
+	n = xg_display_psr_text(b, sizeof(b));
+	xg_pm_exit();
+	if (n < 0)
+		return (n == -ENODEV ? ENODEV : EIO);
+	if ((size_t)n >= sizeof(b))
+		n = sizeof(b) - 1;
+	return SYSCTL_OUT(req, b, n + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_psr_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_psr_info_sysctl, "A", "PSR state and live PSR_STATUS (read-only)");
+static char xg_build_id[] = "core19c gpu-display-power-20261220 (core19b 383a1df0 + 70: debug.xegfx_dc (DC_STATE_EN/DMC counters/power wells), debug.xegfx_psr_info + xgPsrFlush PSR1 frontbuffer hook, GSC no-MEI proxy message demoted to info)";
 SYSCTL_STRING(_debug, OID_AUTO, xegfx_build, CTLFLAG_RD | CTLFLAG_LOCKED, xg_build_id, sizeof(xg_build_id), "XeGfx core build");
 
 /* §32.16: per-request queued->ready->done time, WindowServer vs the rest (i915_gem_execbuffer.c overlay) */
@@ -2209,7 +2272,7 @@ static struct sysctl_oid *const gOids[] = {
 	&sysctl__debug_xegfx_gt,
 	&sysctl__debug_xegfx_gt_act,
 	&sysctl__debug_xegfx_gt_min,
-	&sysctl__debug_xegfx_psr,
+	&sysctl__debug_xegfx_psr, &sysctl__debug_xegfx_dc, &sysctl__debug_xegfx_psr_info,
 };
 
 /* Linux's struct va_format, the argument of "%pV" */

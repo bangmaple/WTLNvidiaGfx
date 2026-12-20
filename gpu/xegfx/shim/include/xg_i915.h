@@ -59,6 +59,8 @@ int xg_i915_reserve_bootfb(unsigned long long offset, unsigned long long size);
 /* 1 when every uabi engine is idle, 0 busy, -ENODEV without an i915 device; does not sleep */
 int xg_i915_idle(void);
 int xg_i915_gt_text(char *out, int max);
+/* core19c: debug.xegfx_dc text (DC_STATE_EN, allowed mask, DMC counters, power wells); the caller holds xg_pm_enter(0) */
+int xg_i915_dc_text(char *out, int max);
 int xg_i915_gt_act_mhz(void);
 int xg_i915_gt_min_mhz(int set_mhz);
 int xg_i915_gt_max_mhz(void);

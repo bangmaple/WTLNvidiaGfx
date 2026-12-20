@@ -4948,3 +4948,15 @@ xg_display_kms_check(struct intel_display *display)
 	if (xg_display_kms_level() >= 3)
 		xg_display_kms_dump(display);	/* the crtc as i915 now knows it, after the commit */
 }
+
+/* core19: debug.xegfx_psr.  set < 0: read (-2 when the display is not adopted); else write display->params.enable_psr */
+int xg_display_psr_param(int set);
+int
+xg_display_psr_param(int set)
+{
+	if (gXgKmsDisplay == NULL)
+		return (-2);
+	if (set >= 0)
+		gXgKmsDisplay->params.enable_psr = set;
+	return (gXgKmsDisplay->params.enable_psr < 0 ? 0 : gXgKmsDisplay->params.enable_psr);
+}

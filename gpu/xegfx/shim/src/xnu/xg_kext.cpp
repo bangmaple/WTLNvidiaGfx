@@ -267,6 +267,8 @@ XeGfxResident::setPowerState(unsigned long ordinal, IOService *)
 
 /* "xgDrmIoctl" (minor, cmd, user arg, int *errno): DRM for WindowServer, through XeGfxAccel's user client */
 extern "C" int xg_display_kms_joiner_info(unsigned int *active, unsigned int *delta, unsigned int *gen);
+extern "C" int xg_display_psr_param(int set);
+extern "C" int xg_fw_no_dmc;
 extern "C" int xg_display_audio_codec_wake(int enable);	/* hdmi-audio x3 */
 extern "C" int xg_display_kms_plane_layout(int want, int *cur);
 extern "C" int xg_display_kms_plane_layout2(int want, int *cur, unsigned int ccs_off, unsigned int ccs_pitch);
@@ -2077,7 +2079,28 @@ xegfx_shmem_t_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 }
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_shmem_t, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
     xegfx_shmem_t_sysctl, "A", "fresh shmem pages: time per stage (get_pages, grab, IOKit, setup, zero, insert, cond_resched)");
-static char xg_build_id[] = "core18c gpu-sleep-wake-20261220 (core18b 03f3e350 + 67 debug.xegfx_gt* sysctls refuse while the GPU is suspended)";
+/*
+ * core19: runtime gate for PSR.  Writes display->params.enable_psr (0 off, 1 PSR1, 2 PSR2); i915 reads it only in
+ * intel_psr_compute_config, so it takes effect at the NEXT modeset (K3 mode change).  Default is the seeded value (0).
+ */
+static int
+xegfx_psr_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	int v = xg_display_psr_param(-2), err;
+
+	if (v == -2)
+		return ENODEV;
+	err = sysctl_handle_int(nullptr, &v, 0, req);
+	if (err || req->newptr == USER_ADDR_NULL)
+		return err;
+	if (v < 0 || v > 2)
+		return EINVAL;
+	(void)xg_display_psr_param(v);
+	return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_psr, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_psr_sysctl, "I", "PSR: 0 off (default), 1 PSR1, 2 PSR2; applies at the next modeset; unproven with the accel");
+static char xg_build_id[] = "core19 gpu-display-power-20261220 (core18c 0c2dcfcb + 68 mtl_dmc.bin embedded so DMC loads, debug.xegfx_psr gate, NVRAM xegfx-disp-psr / xegfx-disp-nodmc)";
 SYSCTL_STRING(_debug, OID_AUTO, xegfx_build, CTLFLAG_RD | CTLFLAG_LOCKED, xg_build_id, sizeof(xg_build_id), "XeGfx core build");
 
 /* §32.16: per-request queued->ready->done time, WindowServer vs the rest (i915_gem_execbuffer.c overlay) */
@@ -2834,6 +2857,7 @@ _start(kmod_info_t *ki, void *)
 			/* level 2 makes intel_bios_init publish XeGfxDisplayNub after parsing the VBT (xg_display_hook.c) */
 			strlcat(xg_env, " compat.linuxkpi.i915_xegfx_disp_level=2", sizeof(xg_env));
 			xg_media_gate();	/* XeGfx M1 */
+			xg_fw_no_dmc = xg_nvram_u32("xegfx-disp-nodmc") == 1;	/* core19: kill switch for the embedded mtl_dmc.bin */
 			/*
 			 * K1 staged eDP takeover (NVRAM xegfx-disp-kms=1): the real display runs -- i915 builds the
 			 * internal panel's outputs and reads the firmware pipe back -- but commits nothing (the overlays
@@ -2854,8 +2878,19 @@ _start(kmod_info_t *ki, void *)
 					 * No DPT either (§32.16): a Tile4 plane then reads the GGTT directly, so the accel's slots
 					 * work for Tile4 frames as they do for linear ones (with DPT, PLANE_SURF names a page table).
 					 */
-					snprintf(kv, sizeof(kv), " compat.linuxkpi.i915_xegfx_no_display=0 compat.linuxkpi.i915_xegfx_kms=%u%s",
-					    kms, kms >= 2 ? " compat.linuxkpi.i915_enable_psr=0 compat.linuxkpi.i915_enable_dpt=0" : "");
+					/*
+					 * core19: NVRAM xegfx-disp-psr (absent = 0 = off, as before; 1 = PSR1 only; 2 = PSR2 allowed,
+					 * unproven) seeds enable_psr for the boot modeset.  Unproven with the accel's direct PLANE_SURF writes.
+					 */
+					uint32_t psr = xg_nvram_u32("xegfx-disp-psr");
+					if (psr > 2)
+						psr = 0;
+					snprintf(kv, sizeof(kv), " compat.linuxkpi.i915_xegfx_no_display=0 compat.linuxkpi.i915_xegfx_kms=%u", kms);
+					if (kms >= 2) {
+						char pv[80];
+						snprintf(pv, sizeof(pv), " compat.linuxkpi.i915_enable_psr=%u compat.linuxkpi.i915_enable_dpt=0", psr);
+						strlcat(kv, pv, sizeof(kv));
+					}
 					strlcat(xg_env, kv, sizeof(xg_env));
 					IOLog("XeGfx: staged eDP takeover armed by NVRAM xegfx-disp-kms=%u (%s)\n", kms,
 					    kms == 1 ? "K1 read-only adoption" : kms == 2 ? "K2a read-only adoption + atomic check" :

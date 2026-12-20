@@ -19,7 +19,7 @@ for cpp in "$ROOT"/shim/src/xnu/*.cpp; do
 done
 # firmware linked into the binary, so no daemon round trip is needed (empty table without linux-firmware)
 FW=${XEGFX_FW:-$HOME/src/xe-src/linux-firmware}
-FWS="mtl_guc_70.bin mtl_huc_gsc.bin mtl_gsc_1.bin ${XEGFX_FW_EXTRA:-}"  # XeGfx M1 (Fromnowon 0030): HuC/GSC for GT1; XEGFX_FW_EXTRA=mtl_dmc.bin (HP DC states)
+FWS="mtl_guc_70.bin mtl_huc_gsc.bin mtl_gsc_1.bin mtl_dmc.bin ${XEGFX_FW_EXTRA:-}"  # XeGfx M1 (Fromnowon 0030): HuC/GSC for GT1; XEGFX_FW_EXTRA=mtl_dmc.bin (HP DC states)
 { printf '.section __DATA,__const\n.p2align 3\n.globl _xg_fw_embedded\n_xg_fw_embedded:\n'
   i=0; for f in $FWS; do [ -f "$FW/$f" ] || continue
     printf '.quad n%d, d%d, e%d - d%d\n' $i $i $i $i; i=$((i+1)); done
@@ -39,7 +39,7 @@ cp "$ROOT/kext/Info.plist" "$B/Info.plist"
 if [ -f "$FW/mtl_guc_70.bin" ]; then
   mkdir -p "$B/Resources"
   cp "$FW/mtl_guc_70.bin" "$FW/LICENSE.i915" "$B/Resources/"
-  for f in mtl_huc_gsc.bin mtl_gsc_1.bin ${XEGFX_FW_EXTRA:-}; do [ -f "$FW/$f" ] && cp "$FW/$f" "$B/Resources/"; done  # XeGfx M1
+  for f in mtl_huc_gsc.bin mtl_gsc_1.bin mtl_dmc.bin ${XEGFX_FW_EXTRA:-}; do [ -f "$FW/$f" ] && cp "$FW/$f" "$B/Resources/"; done  # XeGfx M1
 fi
 codesign -s - -f "$ROOT/out/XeGfx.kext" >/dev/null 2>&1 || true
 echo "XeGfx.kext $(stat -f %z "$B/MacOS/XeGfx") B"

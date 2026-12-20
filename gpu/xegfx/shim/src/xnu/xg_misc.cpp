@@ -21,6 +21,8 @@ struct xg_fw_blob {
 	uint64_t	len;
 };
 extern "C" const xg_fw_blob xg_fw_embedded[];
+extern "C" int xg_fw_no_dmc;	/* core19: NVRAM xegfx-disp-nodmc=1 refuses the embedded DMC image */
+int xg_fw_no_dmc;
 
 /* shared by the waiter and the callback; whoever drops the last reference frees it, so a late callback after a
  * timeout never touches freed memory */
@@ -83,6 +85,8 @@ xg_misc_fw_request(const char *name, void **datap, unsigned long *lenp, unsigned
 	for (const xg_fw_blob *b = xg_fw_embedded; b->name != nullptr; b++) {
 		if (strcmp(b->name, name) != 0)
 			continue;
+		if (xg_fw_no_dmc && strcmp(name, "mtl_dmc.bin") == 0)
+			return (ENOENT);
 		if ((*datap = IOMalloc(b->len)) == nullptr)
 			return (ENOMEM);
 		memcpy(*datap, b->data, b->len);

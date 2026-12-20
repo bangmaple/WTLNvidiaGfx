@@ -3017,6 +3017,25 @@ static int nvAccelXeFlipWaitIdle(SInt64 *waitUs)
     if (idle == 1) OSAddAtomic64(1, &gCntXeDeferIdleWait);
     return (idle == 1);
 }
+// core19c / accel 0.1.30: PSR1 frontbuffer notification.  PLANE_SURF flips and cursor writes are register writes, which the
+// display hardware tracks (they exit PSR).  The CPU-copy path writes the scanout memory and, while PLANE_SURF already points at
+// it, never touches a display register, so PSR would keep replaying the old frame.  Tell core's PSR code (intel_psr_flush,
+// ORIGIN_DIRTYFB: CURSURFLIVE manual exit + re-arm).  A no-op in core while PSR is off (the default); a core without the
+// "xgPsrFlush" platform function answers kIOReturnUnsupported once and the notification switches itself off.
+static SInt64 gCntPsrFlush, gCntPsrFlushFail;
+static volatile SInt32 gPsrFlushOff;
+static void nvXePsrFlush(unsigned pipe)
+{
+    static const OSSymbol *sym;
+    if (gPsrFlushOff) return;
+    IOService *svc = nvAccelResident();
+    if (!svc) return;
+    if (!sym) sym = OSSymbol::withCStringNoCopy("xgPsrFlush");
+    if (!sym) return;
+    const IOReturn rc = svc->callPlatformFunction(sym, false, (void *)(uintptr_t)pipe, nullptr, nullptr, nullptr);
+    if (rc == kIOReturnUnsupported) { OSCompareAndSwap(0, 1, &gPsrFlushOff); return; }
+    if (rc == kIOReturnSuccess) OSAddAtomic64(1, &gCntPsrFlush); else OSAddAtomic64(1, &gCntPsrFlushFail);
+}
 // §32.14: the fence snapshot for a frame being queued; nullptr when switched off or the core cannot take one
 static void *nvAccelXeSnapTake(void)
 {
@@ -4697,6 +4716,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
             if (cur & ~0xfffu) { gDispMmio[reg / 4] = cur; OSAddAtomic64(1, &gCntX3SurfWrites); }
         }
     }
+    if (nvXeIsKmsFB(fb) && !nvIsExtHead(head)) nvXePsrFlush(0);   // core19c: pipe A memory write, see nvXePsrFlush
     if (nvXeIsKmsFB(fb) && nvXeRestoreCopyTarget(fb) != kIOReturnSuccess) {
         OSAddAtomic64(1, &gCntIopLate);
         return kIOReturnSuccess; // Keep the prior frame, without claiming a displayed copy.
@@ -5092,6 +5112,8 @@ NVACCEL_CNT(nvaccel_iop_async_flips,   gCntIopAsync,        "swaps completed asy
 NVACCEL_CNT(nvaccel_iop_async_refused, gCntIopAsyncRefused, "async swaps NVKMS refused (that frame stayed off the panel)");
 NVACCEL_CNT(nvaccel_iop_async_drop,    gCntIopAsyncDrop,    "frames dropped because a flip was still in flight past a refresh period");
 NVACCEL_CNT(nvaccel_iop_late,          gCntIopLate,         "frames kept on the panel because the previous flip had not reached it yet (framebuffer answered busy)");
+NVACCEL_CNT(nvaccel_psr_flush,         gCntPsrFlush,        "core19c: pipe A CPU-copy frames reported to the core PSR code (xgPsrFlush)");
+NVACCEL_CNT(nvaccel_psr_flush_fail,    gCntPsrFlushFail,    "core19c: xgPsrFlush calls the core answered with an error");
 static int gCrcHead = 0;
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_crc_head, CTLFLAG_RW | CTLFLAG_LOCKED, &gCrcHead, 0, "b85k-crc: which head debug.xegfxaccel_crc reads");
 static int nvaccel_crc_sysctl SYSCTL_HANDLER_ARGS;
@@ -5420,6 +5442,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_timeouts); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_wait_max_us);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_refused); sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_drop);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_late);
+    sysctl_register_oid(&sysctl__debug_nvaccel_psr_flush); sysctl_register_oid(&sysctl__debug_nvaccel_psr_flush_fail);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h0);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h1);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h2);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h3);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h4);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h5);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h6);      sysctl_register_oid(&sysctl__debug_nvaccel_igpu);

@@ -14,9 +14,9 @@ other hackintosh projects and keep their credit in the commit messages: ArrowWha
 
 | Kext | Version | sha256 of the binary | Build |
 |---|---|---|---|
-| XeGfx (core) | 0.0.51 (core18b) | `03f3e350bd7423926551ec8081e687e237ed09c2d298a81a42ea4e200dd11fc0` | `tools/hp/build-xegfx-core.sh <tree>` |
-| XeGfxAccel | 0.1.26 (X14) | `9675c8b5279d0f71...` | `OUTROOT=out bash build/nvgfx/build_nvaccel.sh xegfxaccel` |
-| XeGfxDisplay | 0.7.5 | `a2df8e7857ba20f6...` | `KEXTROOT=$PWD/kexts/XeGfxDisplay bash tools/hp/build-xegfxdisplay.sh` |
+| XeGfx (core) | 0.0.55 (core19c) | `fe9c28b2d3fd7ce2...` | `tools/hp/build-xegfx-core.sh <tree>` |
+| XeGfxAccel | 0.1.30 | `60a44b046b1bbb8e...` | `OUTROOT=out bash build/nvgfx/build_nvaccel.sh xegfxaccel` |
+| XeGfxDisplay | 0.7.13 (H11) | `41c3437b6bfde1dd...` | `KEXTROOT=$PWD/kexts/XeGfxDisplay bash tools/hp/build-xegfxdisplay.sh` |
 | XeGfxAGDC | 0.1.1 | `8740bef4162dbfecc4f96f4f2e5eb037dd6d0144768ac51fc74d0e81799b6032` | `OUTROOT=out bash build/nvgfx/build_xegfxagdc.sh` |
 | XeGfxIntelFB | 0.5 | unchanged from upstream | `build/nvgfx` |
 
@@ -32,15 +32,25 @@ from linux-firmware. Its `-ffile-prefix-map` points at the original build path, 
    panel EDID for the CMN 0x148d 1920x1200 panel, S0ix system sleep (i915 dev_pm_ops driver, IOPM child of the GPU,
    sleep gate, GGTT PTE save/restore), `_callout_stop_safe` panic fix, HDMI mirror on pipe B, VideoToolbox
    out-of-process decode nub (`xegfx-vt-oop`), media GT1 bring-up fixes (GuC flush, RC6 restore, WC maps).
-2. **Core 0.0.51**: shmem page runs and page pool (core15-17); the pool now trims on memory pressure and to its low
+2. **Core 0.0.55** (core18c..core19c, see item 6): shmem page runs and page pool (core15-17); the pool now trims on memory pressure and to its low
    watermark each second (core18, `debug.xegfx_shmem_pool_policy`); thread shadow table 4096 -> 65536 slots so it
    cannot fill and lookups stay short (core18b).
-3. **XeGfxAccel 0.1.26**: external displays (head5/head6, zero copy, rotation), GPU sensors, scanout coherency,
+3. **XeGfxAccel 0.1.30** (0.1.26 base): external displays (head5/head6, zero copy, rotation), GPU sensors, scanout coherency,
    pipelined flips, and X13/X14: a flip never scans out an unfinished composite, and short GPU waits keep the
    frame's mark (fixes ~2 s of distortion after unplugging AC).
-4. **XeGfxDisplay 0.7.5**: external framebuffer class (extended desktop, two externals), panel mode ids, rotation,
+4. **XeGfxDisplay 0.7.13** (0.7.5 base): external framebuffer class (extended desktop, two externals), panel mode ids, rotation,
    fastboot console copy, backlight save/restore, backlight dark at display-off and sleep entry.
 5. **XeGfxAGDC 0.1.1**: external framebuffers get a slot in the AGDC table, so WindowServer builds a pipe for them.
+
+6. **Newer core, accel and display work (2026-12-20/21)**:
+   - core18c (0.0.52): `debug.xegfx_gt*` sysctls refuse reads (EAGAIN) while the GPU is in D3hot, where BAR reads give 0xFFFFFFFF.
+   - core19 (0.0.53): the DMC firmware `mtl_dmc.bin` is embedded in the kext (it never loaded before, so runtime power management
+     was disabled); PSR runtime gate `debug.xegfx_psr` (default off) and NVRAM `xegfx-disp-psr`, `xegfx-disp-nodmc`.
+   - core19b (0.0.54): registers `debug.xegfx_psr`. core19c (0.0.55): `debug.xegfx_dc` and `debug.xegfx_psr_info` read-outs,
+     `xgPsrFlush` platform function, GSC proxy failure downgraded to an info line (no CSME/MEI on macOS).
+   - XeGfxAccel 0.1.28 (logs bad `set_id_mode` bits), 0.1.29 (CPU rotate+scale copy, `debug.xegfxaccel_x3scale`), 0.1.30 (PSR flush).
+   - XeGfxDisplay 0.7.6..0.7.13 (H3..H11): hotplug of a rotated external display (mode lists, scaled "looks like" sizes,
+     hi-res mode flag, Default mode so System Settings lists the display); 0.7.8..0.7.10 are trace-only builds.
 
 The userland pieces (Mesa ANV performance patches and the XeMTL binary-patch scripts) are in
 <https://github.com/bangmaple/xegfx-anv-patches>. XeMTLDriver itself is not published here.

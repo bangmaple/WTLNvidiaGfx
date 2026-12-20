@@ -324,6 +324,8 @@ public:
     virtual IOReturn    getCurrentDisplayMode(IODisplayModeID *mode,
                                               IOIndex *depth) APPLE_KEXT_OVERRIDE;
     virtual IOReturn    setDisplayMode(IODisplayModeID mode, IOIndex depth) APPLE_KEXT_OVERRIDE;
+    IOReturn            setDisplayModeImpl(IODisplayModeID mode, IOIndex depth);
+    IOReturn            getAttributeForConnectionImpl(IOIndex connectIndex, IOSelect attribute, uintptr_t *value);
 
     virtual IOReturn    validateDetailedTiming(void *description,
                                                IOByteCount descripSize) APPLE_KEXT_OVERRIDE;

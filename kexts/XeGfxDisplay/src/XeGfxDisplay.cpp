@@ -72,14 +72,32 @@ extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS;
 /* H1: debug.xegfxdisplay_conn_enable (root only, default 1): the built-in panel answers kConnectionEnable /
  * kConnectionCheckEnable with 1, as the external framebuffer already answers its own state.  0 = the old answer (the
  * base class's), for A/B tests.  Registered once, at the first framebuffer start. */
+/* hotplug-h6: debug.xegfxdisplay_trace_attr (root writes, default 1): log the first 300 IOGraphics attribute calls on the
+ * built-in framebuffer (selector as four characters, 'G'et/'S'et, whether per connection), to show who asks what while the
+ * external is plugged.  Logging only; 0 = silent. */
+static int gH5Trace = 1;
+static int gH5Budget = 300;
+static unsigned gH5InfoCalls;
+SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_trace_budget, CTLFLAG_RW | CTLFLAG_LOCKED, &gH5Budget, 0,
+           "calls the hotplug-h6 trace may still log; write 300 to re-arm before a replug");
+#define H5_EVT(fmt, ...) do { \
+    if (gH5Trace && (fConn.caps & XEGFX_CONN_CAP_INTERNAL) && gH5Budget > 0) { gH5Budget--; \
+        XLOG("hotplug-h6: internal event " fmt, ##__VA_ARGS__); } } while (0)
+SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_trace_attr, CTLFLAG_RW | CTLFLAG_LOCKED, &gH5Trace, 0,
+           "1 = trace IOGraphics attribute calls on the built-in framebuffer (hotplug-h5); 0 = off");
+#define H5_NOISY(sel) ((sel) == 'hdcs' || (sel) == 'hdcp' || (sel) == 'sHDC' || (sel) == 'crsr' || (sel) == 'mirr')
+#define H5_TRACE(kind, conn, sel, val) do { \
+    if (gH5Trace && !H5_NOISY((unsigned)(sel)) && (fConn.caps & XEGFX_CONN_CAP_INTERNAL) && gH5Budget > 0) { gH5Budget--; \
+        XLOG("hotplug-h6: internal %c%s '%c%c%c%c' val 0x%lx", (kind), (conn) ? "C" : "", \
+             (char)((sel) >> 24), (char)((sel) >> 16), (char)((sel) >> 8), (char)(sel), (unsigned long)(val)); } } while (0)
 static int gH2ConnChanged = 1;   /* hotplug-h2: debug.xegfxdisplay_conn_changed */
 SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_conn_changed, CTLFLAG_RW | CTLFLAG_LOCKED, &gH2ConnChanged, 0,
            "1 = the built-in framebuffer answers kConnectionChanged 0 (hotplug-h2); 0 = old answer (unsupported)");
-/* hotplug-h4: debug.xegfxdisplay_rot_scaled (root writes, default 1): a rotated external accepts the scaled desktops
- * IOGraphicsLib offers (IOFBInstallScaledResolution), as a real Mac's rotated display lists them.  0 = H2/H3 validator. */
-int gH4RotScaled = 1;
-SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_rot_scaled, CTLFLAG_RW | CTLFLAG_LOCKED, &gH4RotScaled, 0,
-           "1 = rotated external accepts IOGraphicsLib's scaled desktops (hotplug-h4); 0 = only the swapped raster");
+/* hotplug-h3: debug.xegfxdisplay_rot_modes (root writes, default 1): a rotated external keeps one rotated mode per raster
+ * (XeGfxExtDisplay.cpp setDetailedTimings).  0 = the H2 list (only the rasters IOGraphicsLib offers scaler timings for). */
+int gH3RotModes = 1;
+SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_rot_modes, CTLFLAG_RW | CTLFLAG_LOCKED, &gH3RotModes, 0,
+           "1 = rotated external keeps every raster as a rotated mode (hotplug-h3); 0 = old list (unsupported)");
 static int gH1ConnEnable = 1;
 SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_conn_enable, CTLFLAG_RW | CTLFLAG_LOCKED, &gH1ConnEnable, 0,
            "H1: built-in panel answers kConnectionEnable/CheckEnable = 1 (0 = old behaviour)");
@@ -497,8 +515,10 @@ XeGfxFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID mode,
         if (!info)
             return kIOReturnBadArgument;
         int si = s3Index(mode);
-        if ((!fFbModeReady && !(fM3d && fM3dChecks == XEGFX_M3D_CHECKS_ALL)) || si < 0)
+        if ((!fFbModeReady && !(fM3d && fM3dChecks == XEGFX_M3D_CHECKS_ALL)) || si < 0) {
+            H5_EVT("getInformationForDisplayMode id 0x%x UNSUPPORTED (index %d ready %d nDT %u)", (unsigned)mode, si, fFbModeReady ? 1 : 0, (unsigned)fNDT);
             return kIOReturnUnsupported;
+        }
         bzero(info, sizeof *info);
         info->appleTimingID = kIOTimingIDInvalid;
         info->flags         = kIODetailedTimingValid;
@@ -537,6 +557,7 @@ IOReturn
 XeGfxFramebuffer::getInformationForDisplayMode(IODisplayModeID mode,
                                                IODisplayModeInformation *info)
 {
+    gH5InfoCalls++;
     if (fS3) {
         if (!info)
             return kIOReturnBadArgument;
@@ -596,6 +617,7 @@ XeGfxFramebuffer::getInformationForDisplayMode(IODisplayModeID mode,
 IOItemCount
 XeGfxFramebuffer::getDisplayModeCount()
 {
+    H5_EVT("getDisplayModeCount (info calls since last %u)", gH5InfoCalls); gH5InfoCalls = 0;
     /*
      * The single most expensive lesson from NVRMFB (nvrm-fb.cpp:436): macOS
      * builds the whole mode list from this call, BEFORE setDetailedTimings(),
@@ -622,6 +644,7 @@ XeGfxFramebuffer::getDisplayModeCount()
 IOReturn
 XeGfxFramebuffer::getDisplayModes(IODisplayModeID *allDisplayModes)
 {
+    H5_EVT("getDisplayModes");
     if (!allDisplayModes)
         return kIOReturnBadArgument;
     if (fS3) {
@@ -633,6 +656,8 @@ XeGfxFramebuffer::getDisplayModes(IODisplayModeID *allDisplayModes)
             allDisplayModes[n++] = fMeasuredModes[2 + i].modeId;
         for (uint32_t i = 0; i < fNDT; i++)
             allDisplayModes[n++] = (IODisplayModeID)fDT[i].detailedTimingModeID;
+        H5_EVT("getDisplayModes returns %u ids: first 0x%x, native 0x%x, fDT[0] 0x%x, fDT[last] 0x%x", (unsigned)n, (unsigned)allDisplayModes[0],
+               (unsigned)fMeasuredModes[0].modeId, fNDT ? (unsigned)fDT[0].detailedTimingModeID : 0u, fNDT ? (unsigned)fDT[fNDT - 1].detailedTimingModeID : 0u);
         return kIOReturnSuccess;
     }
     for (IOItemCount i = 0; i < fIoModeCount; i++)
@@ -1225,6 +1250,8 @@ XeGfxFramebuffer::validateDetailedTiming(void *description,
             const char *why = "";
             bool ok = timingMatchesAccepted(dt) && scaledOk(dt, &why);
             if (!ok && !*why) why = "raster is not a base mode";
+            H5_EVT("validate desktop %ux%u on %ux%u id 0x%x -> %s", (unsigned)dt->horizontalScaled, (unsigned)dt->verticalScaled,
+                   (unsigned)dt->horizontalActive, (unsigned)dt->verticalActive, (unsigned)dt->detailedTimingModeID, ok ? "OK" : why);
             if (fValidateRejects < 48 || ok)
                 XLOG("A1: validate desktop %ux%u on %ux%u pclk %llu id 0x%x -> %s", (unsigned)dt->horizontalScaled,
                      (unsigned)dt->verticalScaled, (unsigned)dt->horizontalActive, (unsigned)dt->verticalActive,
@@ -1554,6 +1581,7 @@ XeGfxFramebuffer::getVRAMRange()
 IOReturn
 XeGfxFramebuffer::enableController()
 {
+    H5_EVT("enableController");
     if (fS3) {
         if (fM3d) {
             /* M3d: the only IOFramebuffer path that may hand out an aperture.
@@ -1661,6 +1689,15 @@ XeGfxFramebuffer::enableController()
 IOReturn
 XeGfxFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth)
 {
+    IOReturn r = setDisplayModeImpl(mode, depth);
+    H5_EVT("setDisplayMode id 0x%x -> 0x%x (cur 0x%x)", (unsigned)mode, (unsigned)r, (unsigned)fCurrentId);
+    return r;
+}
+
+IOReturn
+XeGfxFramebuffer::setDisplayModeImpl(IODisplayModeID mode, IOIndex depth)
+{
+    H5_EVT("setDisplayMode id 0x%x depth %d", (unsigned)mode, (int)depth);
     if (fS3) {
         int si = s3Index(mode);
         if (depth != 0 || !fFbModeReady || si < 0) {
@@ -1812,6 +1849,7 @@ XeGfxFramebuffer::k4SaveMode(uint32_t mhz, uint32_t w, uint32_t h)
 IOReturn
 XeGfxFramebuffer::getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth)
 {
+    H5_EVT("getCurrentDisplayMode");
     if (mode)  *mode  = fCurrentId;
     if (depth) *depth = 0;
     return kIOReturnSuccess;
@@ -2963,6 +3001,7 @@ XeGfxFramebuffer::setGammaTable(UInt32 channelCount, UInt32 dataCount,
 IOReturn
 XeGfxFramebuffer::setPowerState(unsigned long ordinal, IOService *device)
 {
+    H5_EVT("setPowerState %lu", ordinal);
     readNativePM();
     if (fNativePM)
         return IOFramebuffer::setPowerState(ordinal, device);
@@ -3136,6 +3175,7 @@ XeGfxFramebuffer::nativePowerState(uint32_t newState)
 IOReturn
 XeGfxFramebuffer::getAttribute(IOSelect attribute, uintptr_t *value)
 {
+    H5_TRACE('G', 0, attribute, 0);
     /*
      * NVRMFB forwards almost everything to super::getAttribute and only
      * answers two selectors itself.  Those two are verified against
@@ -3160,6 +3200,7 @@ XeGfxFramebuffer::getAttribute(IOSelect attribute, uintptr_t *value)
 IOReturn
 XeGfxFramebuffer::setAttribute(IOSelect attribute, uintptr_t value)
 {
+    H5_TRACE('S', 0, attribute, value);
     switch (attribute) {
     case kIOPowerStateAttribute:
         if (fNativePM)
@@ -3179,6 +3220,18 @@ IOReturn
 XeGfxFramebuffer::getAttributeForConnection(IOIndex connectIndex,
                                             IOSelect attribute, uintptr_t *value)
 {
+    IOReturn r = getAttributeForConnectionImpl(connectIndex, attribute, value);
+    if (!H5_NOISY((unsigned)attribute))
+        H5_EVT("GC '%c%c%c%c' idx %d -> 0x%x val 0x%lx", (char)(attribute >> 24), (char)(attribute >> 16), (char)(attribute >> 8),
+               (char)attribute, (int)connectIndex, (unsigned)r, (unsigned long)(value && r == kIOReturnSuccess ? *value : 0));
+    return r;
+}
+
+IOReturn
+XeGfxFramebuffer::getAttributeForConnectionImpl(IOIndex connectIndex,
+                                            IOSelect attribute, uintptr_t *value)
+{
+    H5_TRACE('G', 1, attribute, connectIndex);
     if (connectIndex != 0)
         return kIOReturnBadArgument;
 
@@ -3231,6 +3284,7 @@ IOReturn
 XeGfxFramebuffer::setAttributeForConnection(IOIndex connectIndex,
                                             IOSelect attribute, uintptr_t value)
 {
+    H5_TRACE('S', 1, attribute, value);
     if (connectIndex != 0)
         return kIOReturnBadArgument;
 
@@ -3542,6 +3596,7 @@ XeGfxFramebuffer::getAppleSense(IOIndex connectIndex, UInt32 *senseType,
                                 UInt32 *primary, UInt32 *extended,
                                 UInt32 *displayType)
 {
+    H5_EVT("getAppleSense");
     /* Only the internal panel answers, exactly like NVRM: no Apple sense on
      * a DP/eDP link, but AGDC uses this to find the backlight-capable head. */
     if (connectIndex != 0 || !(fConn.caps & XEGFX_CONN_CAP_INTERNAL))
@@ -3560,6 +3615,7 @@ XeGfxFramebuffer::getDDCBlock(IOIndex connectIndex, UInt32 blockNumber,
                               IOSelect blockType, IOOptionBits options,
                               UInt8 *data, IOByteCount *length)
 {
+    H5_EVT("getDDCBlock block %u", (unsigned)blockNumber);
     /* blockNumber is 1-based, as IODisplay asks and NVRMFB answers */
     if (connectIndex != 0 || blockType != kIODDCBlockTypeEDID ||
         blockNumber == 0 || blockNumber * 128u > fConn.edidSize)
@@ -3775,7 +3831,7 @@ bool
 XeGfxFramebuffer::start(IOService *provider)
 {
     XLOG("starting (provider %s)", provider ? provider->getName() : "(none)");
-    { static bool h1Reg; if (!h1Reg) { h1Reg = true; sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_enable); sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_changed); sysctl_register_oid(&sysctl__debug_xegfxdisplay_rot_scaled); } }
+    { static bool h1Reg; if (!h1Reg) { h1Reg = true; sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_enable); sysctl_register_oid(&sysctl__debug_xegfxdisplay_trace_attr); sysctl_register_oid(&sysctl__debug_xegfxdisplay_trace_budget); sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_changed); sysctl_register_oid(&sysctl__debug_xegfxdisplay_rot_modes); } }
 
     /*
      * Switch 1: master gate, default OFF.  probe() normally rejects the match

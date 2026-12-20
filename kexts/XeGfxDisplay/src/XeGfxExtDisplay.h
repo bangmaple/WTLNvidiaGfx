@@ -110,9 +110,14 @@ public:
                                                uintptr_t *value) APPLE_KEXT_OVERRIDE;
     virtual IOReturn setAttributeForConnection(IOIndex connectIndex, IOSelect attribute,
                                                uintptr_t value) APPLE_KEXT_OVERRIDE;
-    virtual IOReturn getAppleSense(IOIndex, UInt32 *, UInt32 *, UInt32 *, UInt32 *) APPLE_KEXT_OVERRIDE
-                     { return kIOReturnUnsupported; }
-    virtual bool     hasDDCConnect(IOIndex) APPLE_KEXT_OVERRIDE { return fOnline && fEdidLen >= 128; }
+    virtual IOReturn getAppleSense(IOIndex, UInt32 *, UInt32 *, UInt32 *, UInt32 *) APPLE_KEXT_OVERRIDE;
+    virtual bool     hasDDCConnect(IOIndex) APPLE_KEXT_OVERRIDE;
+    IOReturn getAttributeForConnectionImpl(IOIndex connectIndex, IOSelect attribute, uintptr_t *value);
+    IOReturn getDDCBlockImpl(IOIndex connectIndex, UInt32 blockNumber, IOSelect blockType,
+                             IOOptionBits options, UInt8 *data, IOByteCount *length);
+    IOReturn getInformationForDisplayModeImpl(IODisplayModeID mode, IODisplayModeInformation *info);
+    IOReturn setDisplayModeImpl(IODisplayModeID mode, IOIndex depth);
+    IOReturn validateDetailedTimingImpl(void *description, IOByteCount size);
     virtual IOReturn getDDCBlock(IOIndex connectIndex, UInt32 blockNumber, IOSelect blockType,
                                  IOOptionBits options, UInt8 *data, IOByteCount *length) APPLE_KEXT_OVERRIDE;
 

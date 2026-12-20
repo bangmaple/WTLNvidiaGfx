@@ -72,23 +72,23 @@ extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS;
 /* H1: debug.xegfxdisplay_conn_enable (root only, default 1): the built-in panel answers kConnectionEnable /
  * kConnectionCheckEnable with 1, as the external framebuffer already answers its own state.  0 = the old answer (the
  * base class's), for A/B tests.  Registered once, at the first framebuffer start. */
-/* hotplug-h6: debug.xegfxdisplay_trace_attr (root writes, default 1): log the first 300 IOGraphics attribute calls on the
+/* hotplug-h7: debug.xegfxdisplay_trace_attr (root writes, default 1): log the first 300 IOGraphics attribute calls on the
  * built-in framebuffer (selector as four characters, 'G'et/'S'et, whether per connection), to show who asks what while the
  * external is plugged.  Logging only; 0 = silent. */
-static int gH5Trace = 1;
-static int gH5Budget = 300;
+int gH5Trace = 1;
+int gH5Budget = 300;
 static unsigned gH5InfoCalls;
 SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_trace_budget, CTLFLAG_RW | CTLFLAG_LOCKED, &gH5Budget, 0,
-           "calls the hotplug-h6 trace may still log; write 300 to re-arm before a replug");
+           "calls the hotplug-h7 trace may still log; write 300 to re-arm before a replug");
 #define H5_EVT(fmt, ...) do { \
     if (gH5Trace && (fConn.caps & XEGFX_CONN_CAP_INTERNAL) && gH5Budget > 0) { gH5Budget--; \
-        XLOG("hotplug-h6: internal event " fmt, ##__VA_ARGS__); } } while (0)
+        XLOG("hotplug-h7: internal event " fmt, ##__VA_ARGS__); } } while (0)
 SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_trace_attr, CTLFLAG_RW | CTLFLAG_LOCKED, &gH5Trace, 0,
            "1 = trace IOGraphics attribute calls on the built-in framebuffer (hotplug-h5); 0 = off");
 #define H5_NOISY(sel) ((sel) == 'hdcs' || (sel) == 'hdcp' || (sel) == 'sHDC' || (sel) == 'crsr' || (sel) == 'mirr')
 #define H5_TRACE(kind, conn, sel, val) do { \
     if (gH5Trace && !H5_NOISY((unsigned)(sel)) && (fConn.caps & XEGFX_CONN_CAP_INTERNAL) && gH5Budget > 0) { gH5Budget--; \
-        XLOG("hotplug-h6: internal %c%s '%c%c%c%c' val 0x%lx", (kind), (conn) ? "C" : "", \
+        XLOG("hotplug-h7: internal %c%s '%c%c%c%c' val 0x%lx", (kind), (conn) ? "C" : "", \
              (char)((sel) >> 24), (char)((sel) >> 16), (char)((sel) >> 8), (char)(sel), (unsigned long)(val)); } } while (0)
 static int gH2ConnChanged = 1;   /* hotplug-h2: debug.xegfxdisplay_conn_changed */
 SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_conn_changed, CTLFLAG_RW | CTLFLAG_LOCKED, &gH2ConnChanged, 0,

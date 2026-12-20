@@ -26,6 +26,15 @@ extern int gH3RotModes;               /* hotplug-h3: debug.xegfxdisplay_rot_mode
 #define detailedTimingModeID __reservedA[0]
 #endif
 
+extern int gH5Trace, gH5Budget;        /* hotplug-h7: the same sysctls as the built-in trace (XeGfxDisplay.cpp) */
+static uint64_t h7Ms(void) { uint64_t a, ns; clock_get_uptime(&a); absolutetime_to_nanoseconds(a, &ns); return ns / 1000000u; }
+#define H7_NOISY(sel) ((sel) == 'hdcs' || (sel) == 'hdcp' || (sel) == 'sHDC' || (sel) == 'crsr' || (sel) == 'mirr')
+static bool gH7Probed, gH7InfoLogged;
+#define H7(fmt, ...) do { if (gH5Trace && gH5Budget > 0) { gH5Budget--; \
+    IOLog(XEGFX_DISPLAY_LOG_PREFIX "hotplug-h7: ext%s up %llu ms edid %u online %d " fmt "\n", fIdx >= 2 ? "/2" : "", \
+          (unsigned long long)h7Ms(), (unsigned)fEdidLen, fOnline ? 1 : 0, ##__VA_ARGS__); } } while (0)
+#define H7_PROBE() do { if (!gH7Probed) { gH7Probed = true; H7("FIRST IOGraphics call"); } } while (0)
+
 #define XXLOG(fmt, ...) IOLog(XEGFX_DISPLAY_LOG_PREFIX "X3%s: " fmt "\n", fIdx >= 2 ? "/2" : "", ##__VA_ARGS__)	/* X4: "X3/2" = pipe C */
 
 OSDefineMetaClassAndStructors(XeGfxExtFramebuffer, IOFramebuffer)
@@ -169,6 +178,8 @@ XeGfxExtFramebuffer::buildModes(bool allowOffline)
     XXLOG("%u mode(s), current %ux%u@%u.%03u (id %d), EDID %u B, %ux%u mm, pipe %u", fModeCount,
           fModes[fCur].x.hdisplay, fModes[fCur].x.vdisplay, fModes[fCur].x.refreshMHz / 1000u,
           fModes[fCur].x.refreshMHz % 1000u, (int)fModes[fCur].id, fEdidLen, fWidthMm, fHeightMm, info.pipe);
+    if (fEdidLen >= 128)
+        H7("EDID valid now (%u B)", (unsigned)fEdidLen);
     if (fEdidLen >= 128) {
         if (OSData *d = OSData::withBytes(fEdid, fEdidLen)) {
             setProperty("XeGfxExtEdid", d);       /* for diagnostics; IODisplay reads it through getDDCBlock */
@@ -415,11 +426,27 @@ XeGfxExtFramebuffer::getDisplayModes(IODisplayModeID *all)
         all[i] = fModes[i].id;
     for (uint32_t k = 0; k < fNRotDT; k++)
         all[fModeCount + k] = (IODisplayModeID)fRotDT[k].detailedTimingModeID;
+    H7_PROBE();
+    H7("getDisplayModes %u ids: first 0x%x last 0x%x (%u plain + %u scaled)", (unsigned)(fModeCount + fNRotDT),
+       fModeCount ? (unsigned)fModes[0].id : 0u, fModeCount + fNRotDT ? (unsigned)all[fModeCount + fNRotDT - 1] : 0u,
+       (unsigned)fModeCount, (unsigned)fNRotDT);
     return kIOReturnSuccess;
 }
 
 IOReturn
 XeGfxExtFramebuffer::getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info)
+{
+    IOReturn r = getInformationForDisplayModeImpl(mode, info);
+    H7_PROBE();
+    if (r != kIOReturnSuccess || !gH7InfoLogged)
+        H7("getInformationForDisplayMode 0x%x -> 0x%x flags 0x%x %ux%u", (unsigned)mode, (unsigned)r,
+           info ? (unsigned)info->flags : 0u, info ? (unsigned)info->nominalWidth : 0u, info ? (unsigned)info->nominalHeight : 0u);
+    gH7InfoLogged = true;
+    return r;
+}
+
+IOReturn
+XeGfxExtFramebuffer::getInformationForDisplayModeImpl(IODisplayModeID mode, IODisplayModeInformation *info)
 {
     int k = rotIndex(mode);
     if (k >= 0 && info) {   /* X3r: a rotated desktop on base mode fRotBase[k] */
@@ -506,6 +533,15 @@ XeGfxExtFramebuffer::getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth
 
 IOReturn
 XeGfxExtFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth)
+{
+    IOReturn r = setDisplayModeImpl(mode, depth);
+    H7_PROBE();
+    H7("setDisplayMode 0x%x depth %d -> 0x%x (cur 0x%x)", (unsigned)mode, (int)depth, (unsigned)r, (unsigned)fCurId);
+    return r;
+}
+
+IOReturn
+XeGfxExtFramebuffer::setDisplayModeImpl(IODisplayModeID mode, IOIndex depth)
 {
     uint32_t rot = 0;
     int i = modeIndex(mode);
@@ -740,6 +776,34 @@ XeGfxExtFramebuffer::setAttribute(IOSelect attribute, uintptr_t value)
 IOReturn
 XeGfxExtFramebuffer::getAttributeForConnection(IOIndex connectIndex, IOSelect attribute, uintptr_t *value)
 {
+    IOReturn r = getAttributeForConnectionImpl(connectIndex, attribute, value);
+    H7_PROBE();
+    if (!H7_NOISY((unsigned)attribute))
+        H7("GC '%c%c%c%c' idx %d -> 0x%x val 0x%lx", (char)(attribute >> 24), (char)(attribute >> 16), (char)(attribute >> 8),
+           (char)attribute, (int)connectIndex, (unsigned)r, (unsigned long)(value && r == kIOReturnSuccess ? *value : 0));
+    return r;
+}
+
+IOReturn
+XeGfxExtFramebuffer::getAppleSense(IOIndex, UInt32 *, UInt32 *, UInt32 *, UInt32 *)
+{
+    H7_PROBE();
+    H7("getAppleSense -> Unsupported");
+    return kIOReturnUnsupported;
+}
+
+bool
+XeGfxExtFramebuffer::hasDDCConnect(IOIndex)
+{
+    const bool r = fOnline && fEdidLen >= 128;
+    H7_PROBE();
+    H7("hasDDCConnect -> %d", r ? 1 : 0);
+    return r;
+}
+
+IOReturn
+XeGfxExtFramebuffer::getAttributeForConnectionImpl(IOIndex connectIndex, IOSelect attribute, uintptr_t *value)
+{
     if (connectIndex != 0)
         return kIOReturnBadArgument;
     switch (attribute) {
@@ -780,6 +844,16 @@ XeGfxExtFramebuffer::setAttributeForConnection(IOIndex connectIndex, IOSelect at
 
 IOReturn
 XeGfxExtFramebuffer::getDDCBlock(IOIndex connectIndex, UInt32 blockNumber, IOSelect blockType,
+                                 IOOptionBits options, UInt8 *data, IOByteCount *length)
+{
+    IOReturn r = getDDCBlockImpl(connectIndex, blockNumber, blockType, options, data, length);
+    H7_PROBE();
+    H7("getDDCBlock %u type 0x%x -> 0x%x", (unsigned)blockNumber, (unsigned)blockType, (unsigned)r);
+    return r;
+}
+
+IOReturn
+XeGfxExtFramebuffer::getDDCBlockImpl(IOIndex connectIndex, UInt32 blockNumber, IOSelect blockType,
                                  IOOptionBits options, UInt8 *data, IOByteCount *length)
 {
     (void)options;
@@ -946,6 +1020,9 @@ XeGfxExtFramebuffer::validateDetailedTiming(void *description, IOByteCount size)
         : (IODetailedTimingInformationV2 *)description;
     int base = -1; uint32_t rot = 0; const char *why = "";
     const bool ok = rotTimingOk(dt, &base, &rot, &why);
+    H7_PROBE();
+    H7("validate %ux%u scaled %ux%u id 0x%x -> %s", (unsigned)dt->horizontalActive, (unsigned)dt->verticalActive,
+       (unsigned)dt->horizontalScaled, (unsigned)dt->verticalScaled, (unsigned)dt->detailedTimingModeID, ok ? "OK" : why);
     static SInt32 logged;
     if (OSIncrementAtomic(&logged) < 48 || ok)
         XXLOG("validate %ux%u scaled %ux%u flags 0x%x clk %llu -> %s", (unsigned)dt->horizontalActive,

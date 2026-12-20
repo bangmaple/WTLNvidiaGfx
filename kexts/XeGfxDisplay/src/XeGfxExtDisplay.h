@@ -172,6 +172,7 @@ private:
     bool     fConnOn = false;
     void     checkLink();
     int      baseForTiming(const IODetailedTimingInformationV2 *dt) const;
+    int      rasterForDesktop(const IODetailedTimingInformationV2 *dt, int base, bool swap) const;
     bool     rotTimingOk(const IODetailedTimingInformationV2 *dt, int *base, uint32_t *rot, const char **why) const;
     int      rotIndex(IODisplayModeID id) const;
     void     publishScalerCaps();

@@ -19,6 +19,7 @@
 #include <string.h>
 #include <pexpert/pexpert.h>          /* PE_parse_boot_argn */
 
+extern int gH10RotRasters;           /* hotplug-h10: debug.xegfxdisplay_rot_rasters (XeGfxDisplay.cpp) */
 extern int gH3RotModes;               /* hotplug-h3: debug.xegfxdisplay_rot_modes (XeGfxDisplay.cpp) */
 
 /* IOFramebuffer keeps a detailed timing's mode id in the first reserved word (as XeGfxDisplay.cpp names it) */
@@ -31,7 +32,7 @@ static uint64_t h7Ms(void) { uint64_t a, ns; clock_get_uptime(&a); absolutetime_
 #define H7_NOISY(sel) ((sel) == 'hdcs' || (sel) == 'hdcp' || (sel) == 'sHDC' || (sel) == 'crsr' || (sel) == 'mirr')
 static bool gH7Probed, gH7InfoLogged;
 #define H7(fmt, ...) do { if (gH5Trace && gH5Budget > 0) { gH5Budget--; \
-    IOLog(XEGFX_DISPLAY_LOG_PREFIX "hotplug-h9: ext%s up %llu ms edid %u online %d " fmt "\n", fIdx >= 2 ? "/2" : "", \
+    IOLog(XEGFX_DISPLAY_LOG_PREFIX "hotplug-h10: ext%s up %llu ms edid %u online %d " fmt "\n", fIdx >= 2 ? "/2" : "", \
           (unsigned long long)h7Ms(), (unsigned)fEdidLen, fOnline ? 1 : 0, ##__VA_ARGS__); } } while (0)
 #define H7_PROBE() do { if (!gH7Probed) { gH7Probed = true; H7("FIRST IOGraphics call"); } } while (0)
 
@@ -978,6 +979,31 @@ XeGfxExtFramebuffer::baseForTiming(const IODetailedTimingInformationV2 *dt) cons
     return -1;
 }
 
+/*
+ * hotplug-h10 (root cause, proven in MonitorPanel): -[MPDisplayMgr _updateDisplaysList] 0x7FFA1CF0E08E/0x7FFA1CF0E093 drops a display whose
+ * defaultMode is nil, and -[MPDisplay refreshModes] only sets it from a mode with kDisplayModeDefaultFlag.  IOGraphicsLib
+ * (IOFBLookDefaultDisplayMode IOGraphicsLib.c:3113, IOFBGetDisplayModeInformation :4124) hands out Default only to a mode that is not
+ * mirror-only (kDisplayModeValidForMirroring/AirPlay).  Rotated, the only timings we accepted were the swapped raster, which IOGraphicsLib
+ * installs from its mirror-only scale-resolutions entries (flags 0x1300003), so no mode could ever be the default.  Its ordinary scaled
+ * desktops (IOFBInstallScaledModes :3658) were rejected.  Accept a scaled desktop when the monitor has a raster of exactly that size
+ * (swapped for 90/270): the mode then scans out that raster 1:1 and the accelerator only rotates, no scaling is needed.
+ */
+int
+XeGfxExtFramebuffer::rasterForDesktop(const IODetailedTimingInformationV2 *dt, int base, bool swap) const
+{
+    if (!gH10RotRasters || base < 0)
+        return -1;
+    const uint32_t w = swap ? dt->verticalScaled : dt->horizontalScaled, h = swap ? dt->horizontalScaled : dt->verticalScaled;
+    int best = -1; uint32_t bestd = 0xffffffffu;
+    for (uint32_t i = 0; i < fModeCount; i++) {
+        if (fModes[i].x.hdisplay != w || fModes[i].x.vdisplay != h) continue;
+        const uint32_t a = fModes[i].x.refreshMHz, c = fModes[base].x.refreshMHz;
+        const uint32_t d = a > c ? a - c : c - a;
+        if (d < bestd) { bestd = d; best = (int)i; }
+    }
+    return best;
+}
+
 bool
 XeGfxExtFramebuffer::rotTimingOk(const IODetailedTimingInformationV2 *dt, int *base, uint32_t *rot, const char **why) const
 {
@@ -991,7 +1017,14 @@ XeGfxExtFramebuffer::rotTimingOk(const IODetailedTimingInformationV2 *dt, int *b
     else if (dt->horizontalScaledInset || dt->verticalScaledInset) w = "inset";
     else if (dt->horizontalBorderLeft | dt->horizontalBorderRight | dt->verticalBorderTop | dt->verticalBorderBottom) w = "borders";
     else if (r & kIOScaleSwapAxes) {
-        if (dt->horizontalScaled != dt->verticalActive || dt->verticalScaled != dt->horizontalActive) w = "rotated size is not the swapped raster";
+        if (dt->horizontalScaled != dt->verticalActive || dt->verticalScaled != dt->horizontalActive) {
+            const int j = rasterForDesktop(dt, b, true);
+            if (j >= 0) b = j; else w = "rotated size is not the swapped raster";
+        }
+    } else if (r && gH10RotRasters && (dt->horizontalScaled || dt->verticalScaled) &&
+               (dt->horizontalScaled != dt->horizontalActive || dt->verticalScaled != dt->verticalActive)) {
+        const int j = rasterForDesktop(dt, b, false);
+        if (j >= 0) b = j; else w = "rotated size is not a monitor raster";
     } else if ((dt->horizontalScaled || dt->verticalScaled) &&
                (dt->horizontalScaled != dt->horizontalActive || dt->verticalScaled != dt->verticalActive))
         w = "scaling (only rotation is offered)";

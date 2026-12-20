@@ -18,6 +18,8 @@ public:
     virtual void submitUpdate(unsigned int, IOAccelBounds*, unsigned int);
     virtual void pickPresentType(unsigned int);
     virtual void _pure335() = 0;
+    // the family overrides IOAccelSurface::set_id_mode here (it rejects kIOAccelSurfaceModeSurface2); declared so NVSurface can call it
+    virtual IOReturn set_id_mode(unsigned int, unsigned int);
 private:
     uint8_t _opaque[kIOAccelLegacySurfaceSize - sizeof(IOAccelSurface)];
 };

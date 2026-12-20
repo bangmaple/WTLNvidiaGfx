@@ -32,7 +32,7 @@ public:
     virtual void set_scaling(unsigned int, IOAccelSurfaceScaling*);
     virtual void add_context_to_list(IOAccelContext2*);
     virtual void remove_context_from_list(IOAccelContext2*);
-    virtual void set_id_mode(unsigned int, unsigned int);
+    virtual IOReturn set_id_mode(unsigned int, unsigned int);
     virtual void set_shape(eIOAccelSurfaceShapeBits, unsigned int, IOAccelDeviceRegion*, unsigned long long);
     virtual void set_shape_backing_length_ext(eIOAccelSurfaceShapeBits, unsigned int, unsigned long long, unsigned int, unsigned long long, IOAccelDeviceRegion*, unsigned long long);
     virtual void surface_lock_options(eLockType, unsigned int, IOAccelSurfaceInformation*, unsigned long long);

@@ -142,6 +142,7 @@ public:
                 ALOG("   surf+0x%04x: %016llx %016llx", 0x1160 + o, qq[o / 8], qq[o / 8 + 1]);
         }
     }
+    IOReturn set_id_mode(unsigned int a0, unsigned int a1) APPLE_KEXT_OVERRIDE;
     uint32_t getDirtyBufferBitsFromPrivateModeBits(unsigned long long a0) APPLE_KEXT_OVERRIDE { ALOG("NVSurface::getDirtyBufferBitsFromPrivateModeBits(0x%llx)", (unsigned long long)a0); return 0; }
 };
 OSDefineMetaClassAndStructors(NVSurface, IOAccelLegacySurface)

@@ -2181,6 +2181,19 @@ void NVResource::free()
     IOAccelResource2::free();
 }
 
+// accelwarn-20261220: IOAccelLegacySurface::set_id_mode() rejects any mode bit in 0xff8073c0 ("Surface mode contains bad bits",
+// kIOReturnBadArgument, nothing applied).  Only the mode is logged here (first calls, with the bits that trip the check); the
+// call is forwarded unchanged, so behaviour is the stock one.
+IOReturn NVSurface::set_id_mode(unsigned int id, unsigned int mode)
+{
+    static volatile SInt32 said = 0;
+    const unsigned int bad = mode & 0xff8073c0u;
+    if (bad && OSIncrementAtomic(&said) < 8)
+        ALOG("accelwarn-20261220: NVSurface::set_id_mode(id 0x%x, mode 0x%x) -- bits 0x%x are illegal for the legacy surface (current mode 0x%x)",
+             id, mode, bad, *(const volatile uint32_t *)((const uint8_t *)this + 0x11B0));
+    return IOAccelLegacySurface::set_id_mode(id, mode);
+}
+
 // 1 = a surface keeps its VRAM across the family's deallocPhysical/allocPhysical (see deallocPhysical).
 static int gVmSticky = 1;
 static SInt64 gCntVmParked, gCntVmUnparked, gCntVmParkReleased;

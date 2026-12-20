@@ -26,12 +26,12 @@ extern int gH3RotModes;               /* hotplug-h3: debug.xegfxdisplay_rot_mode
 #define detailedTimingModeID __reservedA[0]
 #endif
 
-extern int gH5Trace, gH5Budget;        /* hotplug-h8: the same sysctls as the built-in trace (XeGfxDisplay.cpp) */
+extern int gH5Trace, gH5Budget;        /* hotplug-h9: the same sysctls as the built-in trace (XeGfxDisplay.cpp) */
 static uint64_t h7Ms(void) { uint64_t a, ns; clock_get_uptime(&a); absolutetime_to_nanoseconds(a, &ns); return ns / 1000000u; }
 #define H7_NOISY(sel) ((sel) == 'hdcs' || (sel) == 'hdcp' || (sel) == 'sHDC' || (sel) == 'crsr' || (sel) == 'mirr')
 static bool gH7Probed, gH7InfoLogged;
 #define H7(fmt, ...) do { if (gH5Trace && gH5Budget > 0) { gH5Budget--; \
-    IOLog(XEGFX_DISPLAY_LOG_PREFIX "hotplug-h8: ext%s up %llu ms edid %u online %d " fmt "\n", fIdx >= 2 ? "/2" : "", \
+    IOLog(XEGFX_DISPLAY_LOG_PREFIX "hotplug-h9: ext%s up %llu ms edid %u online %d " fmt "\n", fIdx >= 2 ? "/2" : "", \
           (unsigned long long)h7Ms(), (unsigned)fEdidLen, fOnline ? 1 : 0, ##__VA_ARGS__); } } while (0)
 #define H7_PROBE() do { if (!gH7Probed) { gH7Probed = true; H7("FIRST IOGraphics call"); } } while (0)
 

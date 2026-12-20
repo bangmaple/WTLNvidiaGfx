@@ -2100,7 +2100,7 @@ xegfx_psr_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 }
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_psr, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
     xegfx_psr_sysctl, "I", "PSR: 0 off (default), 1 PSR1, 2 PSR2; applies at the next modeset; unproven with the accel");
-static char xg_build_id[] = "core19 gpu-display-power-20261220 (core18c 0c2dcfcb + 68 mtl_dmc.bin embedded so DMC loads, debug.xegfx_psr gate, NVRAM xegfx-disp-psr / xegfx-disp-nodmc)";
+static char xg_build_id[] = "core19b gpu-display-power-20261220 (core18c 0c2dcfcb + 68 mtl_dmc.bin embedded so DMC loads, debug.xegfx_psr gate, NVRAM xegfx-disp-psr / xegfx-disp-nodmc; 69 registers sysctl__debug_xegfx_psr)";
 SYSCTL_STRING(_debug, OID_AUTO, xegfx_build, CTLFLAG_RD | CTLFLAG_LOCKED, xg_build_id, sizeof(xg_build_id), "XeGfx core build");
 
 /* §32.16: per-request queued->ready->done time, WindowServer vs the rest (i915_gem_execbuffer.c overlay) */
@@ -2209,6 +2209,7 @@ static struct sysctl_oid *const gOids[] = {
 	&sysctl__debug_xegfx_gt,
 	&sysctl__debug_xegfx_gt_act,
 	&sysctl__debug_xegfx_gt_min,
+	&sysctl__debug_xegfx_psr,
 };
 
 /* Linux's struct va_format, the argument of "%pV" */

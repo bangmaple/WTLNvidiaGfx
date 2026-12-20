@@ -111,6 +111,12 @@ SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_rot_modes, CTLFLAG_RW | CTLFLAG_LOCKED
 int gH10RotRasters = 1;
 SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_rot_rasters, CTLFLAG_RW | CTLFLAG_LOCKED, &gH10RotRasters, 0,
            "1 = rotated external lists scaled desktops that match a monitor raster (hotplug-h10); 0 = H9 list");
+/* hotplug-h11: debug.xegfxdisplay_rot_scaled (root writes, default 1): a rotated external also accepts IOGraphicsLib's scaled desktops that are NOT a
+ * monitor raster (<= the swapped raster, >= 640x400, width multiple of 16: XeGfxExtDisplay.cpp hotplugH11Scaled).  XeGfxAccel 0.1.29 rotates and scales
+ * those frames into the raster (it gets the desktop size through xgGetScanoutInfo.reserved).  0 = H10 list (rasters only).  Needs accel >= 0.1.29. */
+int gH11RotScaled = 1;
+SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_rot_scaled, CTLFLAG_RW | CTLFLAG_LOCKED, &gH11RotScaled, 0,
+           "1 = rotated external lists scaled desktops that need accel scaling (hotplug-h11, XeGfxAccel >= 0.1.29); 0 = H10 list");
 static int gH1ConnEnable = 1;
 SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_conn_enable, CTLFLAG_RW | CTLFLAG_LOCKED, &gH1ConnEnable, 0,
            "H1: built-in panel answers kConnectionEnable/CheckEnable = 1 (0 = old behaviour)");
@@ -3864,7 +3870,7 @@ bool
 XeGfxFramebuffer::start(IOService *provider)
 {
     XLOG("starting (provider %s)", provider ? provider->getName() : "(none)");
-    { static bool h1Reg; if (!h1Reg) { h1Reg = true; sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_enable); sysctl_register_oid(&sysctl__debug_xegfxdisplay_trace_attr); sysctl_register_oid(&sysctl__debug_xegfxdisplay_trace_budget); sysctl_register_oid(&sysctl__debug_xegfxdisplay_trace_dump); sysctl_register_oid(&sysctl__debug_xegfxdisplay_hires_flag); sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_changed); sysctl_register_oid(&sysctl__debug_xegfxdisplay_rot_modes); sysctl_register_oid(&sysctl__debug_xegfxdisplay_rot_rasters); } }
+    { static bool h1Reg; if (!h1Reg) { h1Reg = true; sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_enable); sysctl_register_oid(&sysctl__debug_xegfxdisplay_trace_attr); sysctl_register_oid(&sysctl__debug_xegfxdisplay_trace_budget); sysctl_register_oid(&sysctl__debug_xegfxdisplay_trace_dump); sysctl_register_oid(&sysctl__debug_xegfxdisplay_hires_flag); sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_changed); sysctl_register_oid(&sysctl__debug_xegfxdisplay_rot_modes); sysctl_register_oid(&sysctl__debug_xegfxdisplay_rot_rasters); sysctl_register_oid(&sysctl__debug_xegfxdisplay_rot_scaled); } }
 
     /*
      * Switch 1: master gate, default OFF.  probe() normally rejects the match

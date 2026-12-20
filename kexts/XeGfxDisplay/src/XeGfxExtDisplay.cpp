@@ -20,6 +20,7 @@
 #include <pexpert/pexpert.h>          /* PE_parse_boot_argn */
 
 extern int gH10RotRasters;           /* hotplug-h10: debug.xegfxdisplay_rot_rasters (XeGfxDisplay.cpp) */
+extern int gH11RotScaled;           /* hotplug-h11: debug.xegfxdisplay_rot_scaled (XeGfxDisplay.cpp) */
 extern int gH3RotModes;               /* hotplug-h3: debug.xegfxdisplay_rot_modes (XeGfxDisplay.cpp) */
 
 /* IOFramebuffer keeps a detailed timing's mode id in the first reserved word (as XeGfxDisplay.cpp names it) */
@@ -596,6 +597,11 @@ XeGfxExtFramebuffer::getPixelInformation(IODisplayModeID mode, IOIndex depth, IO
         info->activeHeight = fModes[i].x.hdisplay;
         info->bytesPerRow = info->activeWidth * 4u;
     }
+    if (k >= 0 && logicalScaled(k)) {   /* hotplug-h11: a scaled desktop that is not the raster: the surface has the desktop's size */
+        info->activeWidth = fRotDT[k].horizontalScaled;
+        info->activeHeight = fRotDT[k].verticalScaled;
+        info->bytesPerRow = info->activeWidth * 4u;
+    }
     info->bytesPerPlane = info->bytesPerRow * info->activeHeight;
     info->bitsPerPixel = 32;
     info->pixelType = kIORGBDirectPixels;
@@ -957,6 +963,11 @@ XeGfxExtFramebuffer::callPlatformFunction(const OSSymbol *functionName, bool wai
         out->vblankNs = fVblNs;
         out->ggtt = fSoGgtt;
         out->reserved = fRot;   /* X3r: kIOScaleRotateFlags the accel applies while copying (0 = none) */
+        {   /* hotplug-h11: bit 0 + bits 8..19 / 20..31 = the logical desktop size when it is not the raster (accel scales it); older accels read only bits 4..7 */
+            const int ck = fRot ? rotIndex(fCurId) : -1;
+            if (ck >= 0 && logicalScaled(ck) && fRotDT[ck].horizontalScaled < 4096 && fRotDT[ck].verticalScaled < 4096)
+                out->reserved |= 1u | (fRotDT[ck].horizontalScaled << 8) | (fRotDT[ck].verticalScaled << 20);
+        }
         return kIOReturnSuccess;
     }
     return IOFramebuffer::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
@@ -1004,6 +1015,20 @@ XeGfxExtFramebuffer::rasterForDesktop(const IODetailedTimingInformationV2 *dt, i
     return best;
 }
 
+/*
+ * hotplug-h11: a scaled rotated desktop that is not a monitor raster (from H4 hotplugH4Scaled).  The raster stays the scanout, the accelerator
+ * (XeGfxAccel >= 0.1.29, nvX3ScaleCopy) rotates and scales the frames into it, aspect kept.  swap = 90/270 (limit is the swapped raster).
+ */
+static bool
+hotplugH11Scaled(const IODetailedTimingInformationV2 *dt, bool swap)
+{
+    if (!gH11RotScaled || !(dt->scalerFlags & kIOScaleRotateFlags))
+        return false;
+    const uint32_t sw = dt->horizontalScaled, sh = dt->verticalScaled;
+    const uint32_t mw = swap ? dt->verticalActive : dt->horizontalActive, mh = swap ? dt->horizontalActive : dt->verticalActive;
+    return sw >= 640 && sh >= 400 && sw <= mw && sh <= mh && !(sw & 15u);
+}
+
 bool
 XeGfxExtFramebuffer::rotTimingOk(const IODetailedTimingInformationV2 *dt, int *base, uint32_t *rot, const char **why) const
 {
@@ -1019,12 +1044,12 @@ XeGfxExtFramebuffer::rotTimingOk(const IODetailedTimingInformationV2 *dt, int *b
     else if (r & kIOScaleSwapAxes) {
         if (dt->horizontalScaled != dt->verticalActive || dt->verticalScaled != dt->horizontalActive) {
             const int j = rasterForDesktop(dt, b, true);
-            if (j >= 0) b = j; else w = "rotated size is not the swapped raster";
+            if (j >= 0) b = j; else if (!hotplugH11Scaled(dt, true)) w = "rotated size is not the swapped raster";
         }
     } else if (r && gH10RotRasters && (dt->horizontalScaled || dt->verticalScaled) &&
                (dt->horizontalScaled != dt->horizontalActive || dt->verticalScaled != dt->verticalActive)) {
         const int j = rasterForDesktop(dt, b, false);
-        if (j >= 0) b = j; else w = "rotated size is not a monitor raster";
+        if (j >= 0) b = j; else if (!hotplugH11Scaled(dt, false)) w = "rotated size is not a monitor raster";
     } else if ((dt->horizontalScaled || dt->verticalScaled) &&
                (dt->horizontalScaled != dt->horizontalActive || dt->verticalScaled != dt->verticalActive))
         w = "scaling (only rotation is offered)";
@@ -1041,6 +1066,17 @@ XeGfxExtFramebuffer::rotIndex(IODisplayModeID id) const
         if ((IODisplayModeID)fRotDT[k].detailedTimingModeID == id)
             return (int)k;
     return -1;
+}
+
+/* hotplug-h11: rotated mode k shows a desktop whose size differs from the (rotated) raster of its base mode */
+bool
+XeGfxExtFramebuffer::logicalScaled(int k) const
+{
+    if (k < 0 || !(fRotDT[k].scalerFlags & kIOScaleRotateFlags) || !(fRotDT[k].horizontalScaled && fRotDT[k].verticalScaled))
+        return false;
+    const XeGfxX3Mode *m = &fModes[fRotBase[k]].x;
+    const bool sw = (fRotDT[k].scalerFlags & kIOScaleSwapAxes) != 0;
+    return fRotDT[k].horizontalScaled != (sw ? m->vdisplay : m->hdisplay) || fRotDT[k].verticalScaled != (sw ? m->hdisplay : m->vdisplay);
 }
 
 IOReturn
@@ -1143,8 +1179,10 @@ XeGfxExtFramebuffer::setDetailedTimings(OSArray *array)
     fNRotDT = n;
     fNPlain = plain;
     if (array) setProperty(kIOFBDetailedTimingsKey, array);
-    XXLOG("setDetailedTimings: %u offered, %u scaler mode(s) kept (%u rotated, %u synthesized per raster: hotplug-h3), %u unscaled ID(s) mapped (X3q)",
-          offered, n, rotated, synth, plain);
+    uint32_t scaledN = 0;
+    for (uint32_t k = 0; k < n; k++) if (logicalScaled((int)k)) scaledN++;
+    XXLOG("setDetailedTimings: %u offered, %u scaler mode(s) kept (%u rotated, %u synthesized per raster: hotplug-h3; %u need accel scaling: hotplug-h11), %u unscaled ID(s) mapped (X3q)",
+          offered, n, rotated, synth, scaledN, plain);
     return kIOReturnSuccess;
 }
 

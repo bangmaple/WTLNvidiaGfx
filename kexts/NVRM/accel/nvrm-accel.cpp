@@ -5533,7 +5533,7 @@ static void nvaccelInstallSysctl(void)
         ALOG("iop: E2 power-off watch %s", pn ? "registered" : "NOT registered"); }
       extern struct sysctl_oid sysctl__debug_nvaccel_iop_xe_locks, sysctl__debug_nvaccel_iop_xe_po, sysctl__debug_nvaccel_iop_xe_tl;
       sysctl_register_oid(&sysctl__debug_nvaccel_iop_xe_locks); sysctl_register_oid(&sysctl__debug_nvaccel_iop_xe_po);
-      { extern struct sysctl_oid sysctl__debug_xegfxaccel_x3; sysctl_register_oid(&sysctl__debug_xegfxaccel_x3); }
+      { extern struct sysctl_oid sysctl__debug_xegfxaccel_x3, sysctl__debug_xegfxaccel_x3scale; sysctl_register_oid(&sysctl__debug_xegfxaccel_x3); sysctl_register_oid(&sysctl__debug_xegfxaccel_x3scale); }
       sysctl_register_oid(&sysctl__debug_nvaccel_iop_xe_tl);
       { extern struct sysctl_oid sysctl__debug_xegfxaccel_x10, sysctl__debug_xegfxaccel_x10_on;   // X10
         sysctl_register_oid(&sysctl__debug_xegfxaccel_x10); sysctl_register_oid(&sysctl__debug_xegfxaccel_x10_on); (void)nvX10On(); }
@@ -6799,7 +6799,7 @@ static IOLock *gX3Lock;
 static struct thread_call *gX3Call[2];   // X4: one worker per external head (5, 6)
 static NVX3Pend gX3Next[2];
 static volatile SInt32 gX3Running[2];
-static SInt64 gCntX3Queued, gCntX3Dropped, gCntX3Done, gCntX3Late, gX3WorkLastUs, gX3WorkMaxUs;
+static SInt64 gCntX3Queued, gCntX3Dropped, gCntX3Done, gCntX3Late, gCntX3Scaled, gX3WorkLastUs, gX3WorkMaxUs;
 extern "C" void _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(void *pipe, void *arg);
 static bool nvX3AsyncOn(void)
 {
@@ -7022,6 +7022,92 @@ static bool nvX3Flip(unsigned head, unsigned w, IOSurface *s, unsigned long long
     gX3Stat[w].lastWhy = "flip";
     return true;
 }
+// X15c (accel 0.1.29, hotplug-h11): scaled copy for a scaled rotated desktop.  XeGfxDisplay 0.7.13 lists "looks like" sizes on a rotated external
+// that are not a monitor raster; its xgGetScanoutInfo then reports the logical desktop size in XeGfxScanoutInfo.reserved (bit 0 = valid, bits 8..19 =
+// width, bits 20..31 = height, bits 4..7 = rotation as before).  WindowServer renders that size, and this CPU path rotates and scales it into the
+// raster, keeping the aspect (black bars).  The head-5/6 plane keeps scanning the same raster, so no plane/pipe register is touched.  Frames that already
+// match the raster (or its rotation) never come here.
+struct NVX3ScEnt { uint16_t i0, i1, w; };
+enum { kX3ScMax = 5120 };
+static NVX3ScEnt gX3ScX[2][kX3ScMax], gX3ScY[2][kX3ScMax];
+static struct NVX3ScKey { unsigned W, H, PW, PH, rot, mode; } gX3ScKey[2];
+static int gX3Scale = 1;   // debug.xegfxaccel_x3scale: 0 = off (scaled frames are dropped as before), 1 = bilinear, 2 = nearest
+SYSCTL_INT(_debug, OID_AUTO, xegfxaccel_x3scale, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gX3Scale, 0,
+           "1 = rotated external scales a non-raster desktop (bilinear), 2 = nearest, 0 = off (X15c hotplug-h11)");
+static const char gX3ScaleMark[] = "X15c hotplug-h11 scaled rotated copy";
+// table for one axis: dn destination pixels over sn source pixels, centres aligned; flip mirrors the source index
+static void nvX3ScTab(NVX3ScEnt *t, unsigned dn, unsigned sn, bool flip, bool nearest)
+{
+    for (unsigned d = 0; d < dn; d++) {
+        const SInt64 s16 = (SInt64)((((uint64_t)(2 * d + 1) * sn) << 16) / (2ull * dn)) - 32768;
+        unsigned i0, i1, w;
+        if (s16 <= 0) { i0 = i1 = 0; w = 0; }
+        else { i0 = (unsigned)(s16 >> 16); w = (unsigned)((s16 & 0xffff) >> 8); i1 = i0 + 1;
+               if (i0 >= sn - 1) { i0 = i1 = sn - 1; w = 0; } }
+        if (nearest) { if (w >= 128) i0 = i1; i1 = i0; w = 0; }
+        if (flip) { i0 = sn - 1 - i0; i1 = sn - 1 - i1; }
+        t[d].i0 = (uint16_t)i0; t[d].i1 = (uint16_t)i1; t[d].w = (uint16_t)w;
+    }
+}
+static inline uint32_t nvX3Lerp(uint32_t a, uint32_t b, unsigned w)   // w 0..255 on b; per-channel, two lanes at a time
+{
+    const uint32_t rb = (((a & 0x00ff00ffu) * (256u - w) + (b & 0x00ff00ffu) * w) >> 8) & 0x00ff00ffu;
+    const uint32_t ag = (((a >> 8) & 0x00ff00ffu) * (256u - w) + ((b >> 8) & 0x00ff00ffu) * w) & 0xff00ff00u;
+    return rb | ag;
+}
+// copy the W x H frame, rotated by rot (0, 0x30 = 90, 0x60 = 180, 0x50 = 270), scaled to fit the PW x PH plane, bars black.  Returns false if it cannot.
+static bool nvX3ScaleCopy(unsigned xw, const unsigned char *src, unsigned long long P, unsigned W, unsigned H, unsigned char *dst, unsigned DP,
+                          unsigned PW, unsigned PH, unsigned rot, int mode)
+{
+    const bool swap = (rot & 0x10u) != 0;
+    const unsigned RW = swap ? H : W, RH = swap ? W : H;   // the frame after rotation
+    if (!PW || !PH || PW > kX3ScMax || PH > kX3ScMax || !RW || !RH || RW > kX3ScMax || RH > kX3ScMax) return false;
+    unsigned dw, dh;
+    if ((uint64_t)RW * PH >= (uint64_t)RH * PW) { dw = PW; dh = (unsigned)(((uint64_t)RH * PW + RW / 2) / RW); }
+    else { dh = PH; dw = (unsigned)(((uint64_t)RW * PH + RH / 2) / RH); }
+    if (dw > PW) dw = PW; if (dh > PH) dh = PH; if (!dw) dw = 1; if (!dh) dh = 1;
+    const unsigned ox = (PW - dw) / 2, oy = (PH - dh) / 2;
+    NVX3ScKey *k = &gX3ScKey[xw];
+    if (k->W != W || k->H != H || k->PW != PW || k->PH != PH || k->rot != rot || k->mode != (unsigned)mode) {
+        // rotated-space x runs along the source y for 90/270 (flipped for 90), rotated-space y along the source x (flipped for 270)
+        const bool fx = rot == 0x30u || rot == 0x60u, fy = rot == 0x50u || rot == 0x60u;
+        nvX3ScTab(gX3ScX[xw], dw, RW, fx, mode == 2);
+        nvX3ScTab(gX3ScY[xw], dh, RH, fy, mode == 2);
+        k->W = W; k->H = H; k->PW = PW; k->PH = PH; k->rot = rot; k->mode = (unsigned)mode;
+        ALOG("X15c: %s: head %u frame %ux%u rot 0x%x -> %ux%u of the %ux%u plane at +%u,+%u (%s)", gX3ScaleMark, 5u + xw, W, H, rot, dw, dh, PW, PH, ox, oy,
+             mode == 2 ? "nearest" : "bilinear");
+    }
+    const NVX3ScEnt *tx = gX3ScX[xw], *ty = gX3ScY[xw];
+    const uint32_t black = 0xff000000u;
+    if (dh < PH || dw < PW)   // bars: whole rows above and below, the two sides of every picture row
+        for (unsigned py = 0; py < PH; py++) {
+            uint32_t *dr = (uint32_t *)(dst + (size_t)py * DP);
+            if (py < oy || py >= oy + dh) { for (unsigned px = 0; px < PW; px++) dr[px] = black; }
+            else { for (unsigned px = 0; px < ox; px++) dr[px] = black; for (unsigned px = ox + dw; px < PW; px++) dr[px] = black; }
+        }
+    enum { B = 64 };
+    for (unsigned by = 0; by < dh; by += B)
+        for (unsigned bx = 0; bx < dw; bx += B) {
+            const unsigned ey = by + B < dh ? by + B : dh, ex = bx + B < dw ? bx + B : dw;
+            for (unsigned py = by; py < ey; py++) {
+                uint32_t *dr = (uint32_t *)(dst + (size_t)(oy + py) * DP) + ox;
+                for (unsigned px = bx; px < ex; px++) {
+                    // source x/y indices and weights: swap exchanges the two tables
+                    const NVX3ScEnt &ex_ = swap ? ty[py] : tx[px], &ey_ = swap ? tx[px] : ty[py];
+                    const uint32_t *r0 = (const uint32_t *)(src + (size_t)ey_.i0 * P);
+                    uint32_t v = r0[ex_.i0];
+                    if (ex_.w | ey_.w) {
+                        const uint32_t *r1 = (const uint32_t *)(src + (size_t)ey_.i1 * P);
+                        const uint32_t top = ex_.w ? nvX3Lerp(v, r0[ex_.i1], ex_.w) : v;
+                        const uint32_t bot = ex_.w ? nvX3Lerp(r1[ex_.i0], r1[ex_.i1], ex_.w) : r1[ex_.i0];
+                        v = ey_.w ? nvX3Lerp(top, bot, ey_.w) : top;
+                    }
+                    dr[px] = v;
+                }
+            }
+        }
+    return true;
+}
 static void nvX3CopyOne(NVDisplayPipe *pipe, IOSurface *s)
 {
     if (__atomic_load_n(&gXeSysSleep, __ATOMIC_ACQUIRE)) { OSAddAtomic64(1, &gCntX3SleepSkip); return; }   // S1
@@ -7046,6 +7132,7 @@ static void nvX3CopyOne(NVDisplayPipe *pipe, IOSurface *s)
         if (sr != kIOReturnSuccess || !si.kva || si.pitch < 4ull * si.width || !si.width || !si.height) return;
     }
     unsigned rot = si.reserved & 0xf0u;
+    bool scaled = false;   // X15c
     const unsigned PW = si.width, PH = si.height, DP = si.pitch;
     const unsigned xw = head == kNvExtHead2 ? 1u : 0u;   // X5
     if (rot != 0 && rot != 0x30u && rot != 0x60u && rot != 0x50u) return;
@@ -7056,6 +7143,23 @@ static void nvX3CopyOne(NVDisplayPipe *pipe, IOSurface *s)
         // is still rotated here.  180 cannot be told apart by size: it follows what the 90/270 frames showed.
         static bool preRot[2];
         const bool swapRot = (rot & 0x10u) != 0;
+        // X15c: a rotated mode whose logical desktop (lw x lh, reported by XeGfxDisplay 0.7.13) is not the raster: rotate and scale it
+        const unsigned lw = (si.reserved >> 8) & 0xfffu, lh = (si.reserved >> 20) & 0xfffu;
+        const bool scMode = rot != 0 && (si.reserved & 1u) && lw && lh && (swapRot ? (lw != PH || lh != PW) : (lw != PW || lh != PH));
+        if (scMode) {
+            if (gX3Scale && W == lw && H == lh) scaled = true;
+            else if (gX3Scale && swapRot && W == lh && H == lw) { scaled = true; rot = 0; }   // WindowServer rotated it already: scale only
+            if (!scaled) {
+                static SInt64 smiss[2];
+                const SInt64 n = OSAddAtomic64(1, &smiss[xw]);
+                if (n < 8 || (n & 0x3ff) == 0)
+                    ALOG("X15c: head %u frame %llux%llu does not match the scaled desktop %ux%u (plane %ux%u, rotation 0x%x, scaling %s) -- not shown (%lld)",
+                         head, W, H, lw, lh, PW, PH, rot, gX3Scale ? "on" : "off", (long long)n + 1);
+                gX3Stat[xw].lastWhy = "frame/scaled desktop mismatch";
+                return;
+            }
+            OSAddAtomic64(1, &gCntX3Scaled);
+        } else
         if (rot != 0 && swapRot && PW != PH && W == PW && H == PH) {
             if (!preRot[xw]) ALOG("X7b: head %u: WindowServer rotates the frames itself (%llux%llu on a %ux%u plane, transform 0x%x)",
                                   head, W, H, PW, PH, rot);
@@ -7064,7 +7168,7 @@ static void nvX3CopyOne(NVDisplayPipe *pipe, IOSurface *s)
         } else if (rot == 0x60u && preRot[xw])
             rot = 0;
         const bool swap = (rot & 0x10u) != 0;
-        if (swap ? (W != PH || H != PW) : (W != PW || H != PH)) {   // fits neither way: say so instead of dropping silently
+        if (!scaled && (swap ? (W != PH || H != PW) : (W != PW || H != PH))) {   // fits neither way: say so instead of dropping silently
             static SInt64 miss[2];
             const SInt64 n = OSAddAtomic64(1, &miss[xw]);
             if (n < 8 || (n & 0x3ff) == 0)
@@ -7075,7 +7179,9 @@ static void nvX3CopyOne(NVDisplayPipe *pipe, IOSurface *s)
         }
     }
     nvX3Retire(xw);
-    if (rot == 0) {
+    if (scaled)
+        nvX3FlipStop(head, xw, "scaled");
+    else if (rot == 0) {
         if (nvX3Flip(head, xw, s, W, H, P, pipe)) {
             nvX3StatFrame(xw);
             OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
@@ -7089,7 +7195,9 @@ static void nvX3CopyOne(NVDisplayPipe *pipe, IOSurface *s)
     if (!src) return;
     unsigned char *dst = (unsigned char *)(uintptr_t)si.kva;
     const uint64_t c0 = mach_absolute_time();
-    if (rot == 0) {
+    if (scaled) {
+        if (!nvX3ScaleCopy(xw, src, P, (unsigned)W, (unsigned)H, dst, DP, PW, PH, rot, gX3Scale)) { gX3Stat[xw].lastWhy = "scaled copy refused"; return; }
+    } else if (rot == 0) {
         if (DP == P) memcpy(dst, src, (size_t)(H * P));
         else {
             const size_t row = (size_t)((P < DP ? P : DP) & ~3ull);
@@ -7189,10 +7297,11 @@ static int nvX3StatText(struct sysctl_oid *, void *, int, struct sysctl_req *req
 {
     char b[1024];
     int n = snprintf(b, sizeof b, "X3i async %s: queued %lld done %lld dropped %lld late %lld; work last %lld us max %lld us; copy last %lld us; "
-             "surf rewrites %lld; sleep skips %lld wait %lld us; X5 zero-copy %s", nvX3AsyncOn() ? "on" : "off (xegfxx3sync)", (long long)gCntX3Queued, (long long)gCntX3Done,
+             "surf rewrites %lld; sleep skips %lld wait %lld us; X5 zero-copy %s; X15c scaled frames %lld (%s)", nvX3AsyncOn() ? "on" : "off (xegfxx3sync)", (long long)gCntX3Queued, (long long)gCntX3Done,
              (long long)gCntX3Dropped, (long long)gCntX3Late, (long long)gX3WorkLastUs, (long long)gX3WorkMaxUs,
              (long long)gIopCopyLastUs, (long long)gCntX3SurfWrites,
-             (long long)gCntX3SleepSkip, (long long)gCntX3SleepWaitUs, nvX3ZeroCopyOn() ? "on" : "off (xegfxx3copy)");
+             (long long)gCntX3SleepSkip, (long long)gCntX3SleepWaitUs, nvX3ZeroCopyOn() ? "on" : "off (xegfxx3copy)",
+             (long long)gCntX3Scaled, gX3Scale == 2 ? "nearest" : gX3Scale ? "bilinear" : "off (debug.xegfxaccel_x3scale)");
     for (unsigned w = 0; w < 2 && n > 0 && (size_t)n < sizeof b; w++) {
         const NVX3HeadStat *st = &gX3Stat[w];
         n += snprintf(b + n, sizeof b - (size_t)n, " | head %u: %lld fps, flips %lld (last %lld us max %lld us), copies %lld "

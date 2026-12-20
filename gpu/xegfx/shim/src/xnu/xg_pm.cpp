@@ -30,6 +30,7 @@
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <libkern/OSAtomic.h>
+#include <sys/proc.h>
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
 
@@ -97,6 +98,25 @@ xg_pm_enter(int block)
 			}
 		}
 		IOLockUnlock(gPmLock);
+	}
+}
+
+/*
+ * core18c: a debug.xegfx_gt* sysctl asked while the gate is closed.  The GPU is in D3hot then (IOPCIFamily moves it to
+ * D0 only after the dark wake, GFX0 setPCIPowerState(ON)); every BAR read returns 0xFFFFFFFF and a forcewake get
+ * wedges the GT (intel_uncore.c fw_domain_wait_ack_clear -> intel_gt_set_wedged_async).  Counts the refusals and logs
+ * the first 8 with the caller's process name.
+ */
+static volatile SInt32 gPmRefused;
+extern "C" void
+xg_pm_refused(const char *what)
+{
+	SInt32 n = OSIncrementAtomic(&gPmRefused) + 1;
+	char nm[32] = { 0 };
+
+	if (n <= 8) {
+		proc_selfname(nm, sizeof(nm));
+		IOLog("XeGfx: pm: core18c refused %s from %s while suspended (%d refused so far)\n", what, nm, (int)n);
 	}
 }
 

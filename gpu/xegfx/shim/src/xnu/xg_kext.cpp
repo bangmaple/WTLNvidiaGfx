@@ -193,6 +193,7 @@ private:
 extern "C" void xg_pm_init(IOService *resident);
 extern "C" IOReturn xg_pm_set_power(unsigned long ordinal);
 extern "C" int xg_pm_enter(int block);
+extern "C" void xg_pm_refused(const char *what);
 extern "C" void xg_pm_exit(void);
 
 static XeGfxResident *gResident;
@@ -1868,8 +1869,15 @@ static int
 xegfx_gt_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
 	char b[256];
-	int n = xg_i915_gt_text(b, sizeof(b));
+	int n;
 
+	/* core18c: the GT is not powered while the gate is closed (system sleep, dark wake): no MMIO */
+	if (!xg_pm_enter(0)) {
+		xg_pm_refused("debug.xegfx_gt");
+		return EAGAIN;
+	}
+	n = xg_i915_gt_text(b, sizeof(b));
+	xg_pm_exit();
 	if (n < 0)
 		return ENODEV;
 	if ((size_t)n >= sizeof(b))
@@ -1881,8 +1889,15 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LO
 static int
 xegfx_gt_act_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-	int v = xg_i915_gt_act_mhz();
+	int v;
 
+	if (!xg_pm_enter(0)) {	/* core18c: see xegfx_gt_sysctl; "0 while the GT sleeps" */
+		xg_pm_refused("debug.xegfx_gt_act");
+		v = 0;
+		return SYSCTL_OUT(req, &v, sizeof(v));
+	}
+	v = xg_i915_gt_act_mhz();
+	xg_pm_exit();
 	return SYSCTL_OUT(req, &v, sizeof(v));
 }
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt_act, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
@@ -1890,13 +1905,20 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt_act, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_L
 static int
 xegfx_gt_min_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-	int v = xg_i915_gt_min_mhz(0), err;
+	int v, err;
 
+	if (!xg_pm_enter(0)) {	/* core18c: see xegfx_gt_sysctl */
+		xg_pm_refused("debug.xegfx_gt_min");
+		return EAGAIN;
+	}
+	v = xg_i915_gt_min_mhz(0);
 	err = sysctl_handle_int(nullptr, &v, 0, req);
-	if (err || req->newptr == USER_ADDR_NULL)
-		return err;
-	v = xg_i915_gt_min_mhz(v);
-	return v < 0 ? EINVAL : 0;
+	if (!err && req->newptr != USER_ADDR_NULL) {
+		v = xg_i915_gt_min_mhz(v);
+		err = v < 0 ? EINVAL : 0;
+	}
+	xg_pm_exit();
+	return err;
 }
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt_min, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
     xegfx_gt_min_sysctl, "I", "GPU minimum clock, MHz (write to set; i915 clamps it to RPn..max)");
@@ -2055,7 +2077,7 @@ xegfx_shmem_t_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 }
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_shmem_t, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
     xegfx_shmem_t_sysctl, "A", "fresh shmem pages: time per stage (get_pages, grab, IOKit, setup, zero, insert, cond_resched)");
-static char xg_build_id[] = "core18b gpu-kernel-core18-20261219 (core18 4999b3b2 + 66 thread shadow table 65536 slots)";
+static char xg_build_id[] = "core18c gpu-sleep-wake-20261220 (core18b 03f3e350 + 67 debug.xegfx_gt* sysctls refuse while the GPU is suspended)";
 SYSCTL_STRING(_debug, OID_AUTO, xegfx_build, CTLFLAG_RD | CTLFLAG_LOCKED, xg_build_id, sizeof(xg_build_id), "XeGfx core build");
 
 /* §32.16: per-request queued->ready->done time, WindowServer vs the rest (i915_gem_execbuffer.c overlay) */

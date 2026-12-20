@@ -146,7 +146,7 @@ private:
     uint32_t fModeCount = 0;
     int      fCur = -1;                     /* index into fModes */
     /* X3r rotation: detailed timings IOGraphicsLib hands us for a rotated transform (scaler flags 90/180/270) */
-    enum { kMaxRotDT = 32 };
+    enum { kMaxRotDT = 64 };   /* hotplug-h3: IOGraphicsLib's own + one synthesized per raster (XEGFX_X3_MAX_MODES) */
     IODetailedTimingInformationV2 fRotDT[kMaxRotDT];
     uint8_t  fRotBase[kMaxRotDT];
     uint32_t fNRotDT = 0;

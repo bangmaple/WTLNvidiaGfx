@@ -75,6 +75,11 @@ extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS;
 static int gH2ConnChanged = 1;   /* hotplug-h2: debug.xegfxdisplay_conn_changed */
 SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_conn_changed, CTLFLAG_RW | CTLFLAG_LOCKED, &gH2ConnChanged, 0,
            "1 = the built-in framebuffer answers kConnectionChanged 0 (hotplug-h2); 0 = old answer (unsupported)");
+/* hotplug-h3: debug.xegfxdisplay_rot_modes (root writes, default 1): a rotated external keeps one rotated mode per raster
+ * (XeGfxExtDisplay.cpp setDetailedTimings).  0 = the H2 list (only the rasters IOGraphicsLib offers scaler timings for). */
+int gH3RotModes = 1;
+SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_rot_modes, CTLFLAG_RW | CTLFLAG_LOCKED, &gH3RotModes, 0,
+           "1 = rotated external keeps every raster as a rotated mode (hotplug-h3); 0 = old list (unsupported)");
 static int gH1ConnEnable = 1;
 SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_conn_enable, CTLFLAG_RW | CTLFLAG_LOCKED, &gH1ConnEnable, 0,
            "H1: built-in panel answers kConnectionEnable/CheckEnable = 1 (0 = old behaviour)");
@@ -3770,7 +3775,7 @@ bool
 XeGfxFramebuffer::start(IOService *provider)
 {
     XLOG("starting (provider %s)", provider ? provider->getName() : "(none)");
-    { static bool h1Reg; if (!h1Reg) { h1Reg = true; sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_enable); sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_changed); } }
+    { static bool h1Reg; if (!h1Reg) { h1Reg = true; sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_enable); sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_changed); sysctl_register_oid(&sysctl__debug_xegfxdisplay_rot_modes); } }
 
     /*
      * Switch 1: master gate, default OFF.  probe() normally rejects the match

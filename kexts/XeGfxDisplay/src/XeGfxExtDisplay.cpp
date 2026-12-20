@@ -19,6 +19,8 @@
 #include <string.h>
 #include <pexpert/pexpert.h>          /* PE_parse_boot_argn */
 
+extern int gH3RotModes;               /* hotplug-h3: debug.xegfxdisplay_rot_modes (XeGfxDisplay.cpp) */
+
 /* IOFramebuffer keeps a detailed timing's mode id in the first reserved word (as XeGfxDisplay.cpp names it) */
 #ifndef detailedTimingModeID
 #define detailedTimingModeID __reservedA[0]
@@ -988,11 +990,51 @@ XeGfxExtFramebuffer::setDetailedTimings(OSArray *array)
         if (rot) rotated++;
         n++;
     }
+    /*
+     * hotplug-h3 (root cause of "Displays lists only the Built-in Display" after a rotation): IOGraphicsLib builds scaled
+     * and rotated timings only on the native raster (every offered timing was 1920x1080), and validateDetailedTiming
+     * rejects every scaled size but the swapped raster.  With a transform set it lists only transformed modes, so the
+     * display kept ONE mode (1080x1920) where it had one mode per raster unrotated, and System Settings dropped it.
+     * Give every other raster its own rotated mode (same raster, swapped scaled size; the scanout and plane logic are
+     * unchanged: setDisplayMode already switches the base raster and the accelerator rotates the frames).
+     */
+    uint32_t synth = 0;
+    const IODetailedTimingInformationV2 *tpl = nullptr;
+    for (uint32_t k = 0; gH3RotModes && k < n && !tpl; k++)
+        if (fRotDT[k].scalerFlags & kIOScaleRotateFlags)
+            tpl = &fRotDT[k];
+    if (tpl) {
+        const uint32_t sf = tpl->scalerFlags;
+        const uint32_t rf = sf & kIOScaleRotateFlags;
+        for (uint32_t i = 0; i < fModeCount && n < kMaxRotDT; i++) {
+            bool have = false;
+            for (uint32_t k = 0; k < n; k++)
+                if (fRotBase[k] == i && (fRotDT[k].scalerFlags & kIOScaleRotateFlags) == rf)
+                    have = true;
+            if (have)
+                continue;
+            IODetailedTimingInformationV2 d = fModes[i].dt;
+            const bool sw = (rf & kIOScaleSwapAxes) != 0;
+            d.scalerFlags = sf;
+            d.horizontalScaled = sw ? d.verticalActive : d.horizontalActive;
+            d.verticalScaled = sw ? d.horizontalActive : d.verticalActive;
+            d.horizontalScaledInset = d.verticalScaledInset = 0;
+            d.detailedTimingModeID = 0x7e000000u | ((rf & 0xffu) << 8) | (i + 1u);   /* driver range: no clash with 0x8xxxxxxx or fModes ids */
+            int b2 = -1; uint32_t r2 = 0;
+            if (!rotTimingOk(&d, &b2, &r2, nullptr) || b2 != (int)i || r2 != rf)
+                continue;
+            fRotDT[n] = d;
+            fRotBase[n] = (uint8_t)i;
+            rotated++;
+            synth++;
+            n++;
+        }
+    }
     fNRotDT = n;
     fNPlain = plain;
     if (array) setProperty(kIOFBDetailedTimingsKey, array);
-    XXLOG("setDetailedTimings: %u offered, %u scaler mode(s) kept (%u rotated), %u unscaled ID(s) mapped (X3q)", offered,
-          n, rotated, plain);
+    XXLOG("setDetailedTimings: %u offered, %u scaler mode(s) kept (%u rotated, %u synthesized per raster: hotplug-h3), %u unscaled ID(s) mapped (X3q)",
+          offered, n, rotated, synth, plain);
     return kIOReturnSuccess;
 }
 

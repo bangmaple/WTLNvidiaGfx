@@ -72,23 +72,26 @@ extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS;
 /* H1: debug.xegfxdisplay_conn_enable (root only, default 1): the built-in panel answers kConnectionEnable /
  * kConnectionCheckEnable with 1, as the external framebuffer already answers its own state.  0 = the old answer (the
  * base class's), for A/B tests.  Registered once, at the first framebuffer start. */
-/* hotplug-h7: debug.xegfxdisplay_trace_attr (root writes, default 1): log the first 300 IOGraphics attribute calls on the
+/* hotplug-h8: debug.xegfxdisplay_trace_attr (root writes, default 1): log the first 300 IOGraphics attribute calls on the
  * built-in framebuffer (selector as four characters, 'G'et/'S'et, whether per connection), to show who asks what while the
  * external is plugged.  Logging only; 0 = silent. */
 int gH5Trace = 1;
 int gH5Budget = 300;
 static unsigned gH5InfoCalls;
+static int gH8Dump = 600;
+SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_trace_dump, CTLFLAG_RW | CTLFLAG_LOCKED, &gH8Dump, 0,
+           "mode-list dump lines hotplug-h8 may still log; write 600 to re-arm");
 SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_trace_budget, CTLFLAG_RW | CTLFLAG_LOCKED, &gH5Budget, 0,
-           "calls the hotplug-h7 trace may still log; write 300 to re-arm before a replug");
+           "calls the hotplug-h8 trace may still log; write 300 to re-arm before a replug");
 #define H5_EVT(fmt, ...) do { \
     if (gH5Trace && (fConn.caps & XEGFX_CONN_CAP_INTERNAL) && gH5Budget > 0) { gH5Budget--; \
-        XLOG("hotplug-h7: internal event " fmt, ##__VA_ARGS__); } } while (0)
+        XLOG("hotplug-h8: internal event " fmt, ##__VA_ARGS__); } } while (0)
 SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_trace_attr, CTLFLAG_RW | CTLFLAG_LOCKED, &gH5Trace, 0,
            "1 = trace IOGraphics attribute calls on the built-in framebuffer (hotplug-h5); 0 = off");
 #define H5_NOISY(sel) ((sel) == 'hdcs' || (sel) == 'hdcp' || (sel) == 'sHDC' || (sel) == 'crsr' || (sel) == 'mirr')
 #define H5_TRACE(kind, conn, sel, val) do { \
     if (gH5Trace && !H5_NOISY((unsigned)(sel)) && (fConn.caps & XEGFX_CONN_CAP_INTERNAL) && gH5Budget > 0) { gH5Budget--; \
-        XLOG("hotplug-h7: internal %c%s '%c%c%c%c' val 0x%lx", (kind), (conn) ? "C" : "", \
+        XLOG("hotplug-h8: internal %c%s '%c%c%c%c' val 0x%lx", (kind), (conn) ? "C" : "", \
              (char)((sel) >> 24), (char)((sel) >> 16), (char)((sel) >> 8), (char)(sel), (unsigned long)(val)); } } while (0)
 static int gH2ConnChanged = 1;   /* hotplug-h2: debug.xegfxdisplay_conn_changed */
 SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_conn_changed, CTLFLAG_RW | CTLFLAG_LOCKED, &gH2ConnChanged, 0,
@@ -658,6 +661,24 @@ XeGfxFramebuffer::getDisplayModes(IODisplayModeID *allDisplayModes)
             allDisplayModes[n++] = (IODisplayModeID)fDT[i].detailedTimingModeID;
         H5_EVT("getDisplayModes returns %u ids: first 0x%x, native 0x%x, fDT[0] 0x%x, fDT[last] 0x%x", (unsigned)n, (unsigned)allDisplayModes[0],
                (unsigned)fMeasuredModes[0].modeId, fNDT ? (unsigned)fDT[0].detailedTimingModeID : 0u, fNDT ? (unsigned)fDT[fNDT - 1].detailedTimingModeID : 0u);
+        if (gH5Trace && (fConn.caps & XEGFX_CONN_CAP_INTERNAL) && gH8Dump > 0) {
+            /* hotplug-h8: what we answer for every id, compact: id:flags:WxH (flags are IODisplayModeInformation.flags) */
+            static unsigned gen;
+            char buf[240]; unsigned len = 0, per = 0;
+            gen++;
+            buf[0] = 0;
+            for (uint32_t k = 0; k < n && gH8Dump > 0; k++) {
+                IODisplayModeInformation mi; bzero(&mi, sizeof mi);
+                IOReturn rr = getInformationForDisplayMode(allDisplayModes[k], &mi);
+                len += snprintf(buf + len, sizeof buf - len, " %x:%x:%ux%u%s", (unsigned)allDisplayModes[k], (unsigned)mi.flags,
+                                (unsigned)mi.nominalWidth, (unsigned)mi.nominalHeight, rr ? "!" : "");
+                if (++per == 8 || k + 1 == n) {
+                    gH8Dump--;
+                    XLOG("hotplug-h8: dump#%u [%u..%u]%s", gen, (unsigned)(k + 1 - per), (unsigned)k, buf);
+                    len = 0; per = 0; buf[0] = 0;
+                }
+            }
+        }
         return kIOReturnSuccess;
     }
     for (IOItemCount i = 0; i < fIoModeCount; i++)
@@ -3831,7 +3852,7 @@ bool
 XeGfxFramebuffer::start(IOService *provider)
 {
     XLOG("starting (provider %s)", provider ? provider->getName() : "(none)");
-    { static bool h1Reg; if (!h1Reg) { h1Reg = true; sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_enable); sysctl_register_oid(&sysctl__debug_xegfxdisplay_trace_attr); sysctl_register_oid(&sysctl__debug_xegfxdisplay_trace_budget); sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_changed); sysctl_register_oid(&sysctl__debug_xegfxdisplay_rot_modes); } }
+    { static bool h1Reg; if (!h1Reg) { h1Reg = true; sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_enable); sysctl_register_oid(&sysctl__debug_xegfxdisplay_trace_attr); sysctl_register_oid(&sysctl__debug_xegfxdisplay_trace_budget); sysctl_register_oid(&sysctl__debug_xegfxdisplay_trace_dump); sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_changed); sysctl_register_oid(&sysctl__debug_xegfxdisplay_rot_modes); } }
 
     /*
      * Switch 1: master gate, default OFF.  probe() normally rejects the match

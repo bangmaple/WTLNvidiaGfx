@@ -31,6 +31,7 @@
 #include <string.h>                   /* memcpy/strlen/strlcpy (kernel)    */
 #include <mach/kmod.h>                /* kmod_info_t / _kmod_info symbol   */
 #include <libkern/c++/OSIterator.h>
+#include <sys/sysctl.h>                /* H1: debug.xegfxdisplay_conn_enable */
 #include <libkern/c++/OSSymbol.h>
 #include <IOKit/graphics/IODisplay.h>   /* B1: IODisplayParameterHandler, brightness keys */
 #include <IOKit/pwr_mgt/RootDomain.h>    /* B3: registerPrioritySleepWakeInterest */
@@ -67,6 +68,16 @@ extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
 extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxDisplay, "0.5", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
+
+/* H1: debug.xegfxdisplay_conn_enable (root only, default 1): the built-in panel answers kConnectionEnable /
+ * kConnectionCheckEnable with 1, as the external framebuffer already answers its own state.  0 = the old answer (the
+ * base class's), for A/B tests.  Registered once, at the first framebuffer start. */
+static int gH2ConnChanged = 1;   /* hotplug-h2: debug.xegfxdisplay_conn_changed */
+SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_conn_changed, CTLFLAG_RW | CTLFLAG_LOCKED, &gH2ConnChanged, 0,
+           "1 = the built-in framebuffer answers kConnectionChanged 0 (hotplug-h2); 0 = old answer (unsupported)");
+static int gH1ConnEnable = 1;
+SYSCTL_INT(_debug, OID_AUTO, xegfxdisplay_conn_enable, CTLFLAG_RW | CTLFLAG_LOCKED, &gH1ConnEnable, 0,
+           "H1: built-in panel answers kConnectionEnable/CheckEnable = 1 (0 = old behaviour)");
 
 #define XLOG(fmt, ...) \
     IOLog(XEGFX_DISPLAY_LOG_PREFIX fmt "\n", ##__VA_ARGS__)
@@ -3178,6 +3189,24 @@ XeGfxFramebuffer::getAttributeForConnection(IOIndex connectIndex,
         if (value)
             *value = (fConn.caps & XEGFX_CONN_CAP_INTERNAL) ? kIOConnectionBuiltIn : 0;
         return kIOReturnSuccess;
+    case kConnectionEnable:             /* H1: the built-in panel is always connected (see the external fb) */
+    case kConnectionCheckEnable:
+        if (gH1ConnEnable && (fConn.caps & XEGFX_CONN_CAP_INTERNAL)) {
+            if (value)
+                *value = 1;
+            return kIOReturnSuccess;
+        }
+        return IOFramebuffer::getAttributeForConnection(connectIndex, attribute, value);
+    case kConnectionChanged:
+        /* hotplug-h2: the controller's other head (external X3 hotplug) changed, this head did not.  IOGraphics asks every
+         * framebuffer of the dependent group; "unsupported" lets it tear down and re-probe this panel's IODisplayConnect,
+         * which WindowServer sees as the built-in display going offline. */
+        if (gH2ConnChanged && (fConn.caps & XEGFX_CONN_CAP_INTERNAL)) {
+            if (value)
+                *value = 0;
+            return kIOReturnSuccess;
+        }
+        return IOFramebuffer::getAttributeForConnection(connectIndex, attribute, value);
     case kConnectionSupportsHLDDCSense:
         if (value)
             *value = 1;
@@ -3741,6 +3770,7 @@ bool
 XeGfxFramebuffer::start(IOService *provider)
 {
     XLOG("starting (provider %s)", provider ? provider->getName() : "(none)");
+    { static bool h1Reg; if (!h1Reg) { h1Reg = true; sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_enable); sysctl_register_oid(&sysctl__debug_xegfxdisplay_conn_changed); } }
 
     /*
      * Switch 1: master gate, default OFF.  probe() normally rejects the match

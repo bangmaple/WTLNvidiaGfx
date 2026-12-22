@@ -14,17 +14,18 @@ other hackintosh projects and keep their credit in the commit messages: ArrowWha
 
 | Kext | Version | sha256 of the binary | Build |
 |---|---|---|---|
-| XeGfx (core) | 0.0.55 (core19c) | `fe9c28b2d3fd7ce2...` | `tools/hp/build-xegfx-core.sh <tree>` |
-| XeGfxAccel | 0.1.30 | `60a44b046b1bbb8e...` | `OUTROOT=out bash build/nvgfx/build_nvaccel.sh xegfxaccel` |
+| XeGfx (core) | 0.0.59 (xegfx-shrink-20261222d), running | `8d8983280d8275b4b72c1575cee0db6015b308325b3d2bf4f14f312c1381d9e3` | `tools/hp/build-xegfx-core.sh <tree>` |
+| XeGfxAccel | 0.1.31, running | `1ac507acecad0d4d7e925d34fe99050ca10e48004eeb9cd36e30541cd8bb2c9f` | `OUTROOT=out bash build/nvgfx/build_nvaccel.sh xegfxaccel` |
 | XeGfxDisplay | 0.7.13 (H11) | `41c3437b6bfde1dd...` | `KEXTROOT=$PWD/kexts/XeGfxDisplay bash tools/hp/build-xegfxdisplay.sh` |
 | XeGfxAGDC | 0.1.1 | `8740bef4162dbfecc4f96f4f2e5eb037dd6d0144768ac51fc74d0e81799b6032` | `OUTROOT=out bash build/nvgfx/build_xegfxagdc.sh` |
 | XeGfxIntelFB | 0.5 | unchanged from upstream | `build/nvgfx` |
 
-Accel, Display and AGDC were rebuilt from this branch and give the hashes above bit for bit
+The Display and AGDC hashes were rebuilt from this branch bit for bit, and so was XeGfxAccel up to 0.1.30
 (`SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk`, ad-hoc signed with `codesign -f -s -`).
-The core hash comes from the same source tree (verified identical) built with `build-xegfx-core.sh`. That script
-needs the Linux i915/drm sources the upstream harness links (`gpu/xegfx/harness`) and the MTL GuC/HuC/GSC firmware
-from linux-firmware. Its `-ffile-prefix-map` points at the original build path, which the hash depends on.
+The XeGfx 0.0.59 and XeGfxAccel 0.1.31 hashes are those of the installed binaries. They were built from local trees
+whose sources match this branch; they were not rebuilt from a fresh clone. The core build needs the Linux i915/drm
+sources the upstream harness links (`gpu/xegfx/harness`) and the MTL GuC/HuC/GSC/DMC firmware from linux-firmware.
+Its `-ffile-prefix-map` points at the original build path, which the hash depends on.
 
 ## What changed and why (one commit per kext)
 
@@ -54,6 +55,22 @@ from linux-firmware. Its `-ffile-prefix-map` points at the original build path, 
 
 The userland pieces (Mesa ANV performance patches and the XeMTL binary-patch scripts) are in
 <https://github.com/bangmaple/xegfx-anv-patches>. XeMTLDriver itself is not published here.
+
+7. **Memory shrinker and screenshot lock counts (2026-12-21/22)**:
+   - XeGfxAccel 0.1.31: XGDR user-client selector 14 (surface id to read-only and write lock counts, read-only), used
+     by the xesnap "lockwait" in WindowServer. That path did not catch the screenshot lock (it is taken after commit);
+     later xesnap builds fix it in userland. See the xegfx-anv-patches repository.
+   - core 0.0.56: under memory pressure, idle shmem buffer objects are copied to a pageable store and their wired pages
+     freed; they are restored when used again. The shmem pool pressure trim also works now.
+     sha256 `6a29c3b2147f887f10cfd7a6d5e4e504f92f0e6e210a8aa4bfa16be397c038ac`.
+   - core 0.0.57: a buffer restored in the last 120 s is skipped (in the 0.0.56 test about 40 % of stored pages came
+     straight back). sha256 `c9a972b964e525e919e89b24758eda7e302eb063a3a09fbff930d7f4f7cc2114`.
+   - core 0.0.58: a restored buffer stays resident until freed, one pass per pressure rise (0.0.57 under a held warning
+     level restored 73 % of stored pages). sha256 `977eba393e29a2c8ef1d478e72cd574461d19fd2d0ab12a923590835ec500fa3`.
+   - core 0.0.59: repeat a pass every 10 s while pressure stays, as long as the last pass stored a new buffer (with 0.0.58
+     the single pass hit a hot 128 MB buffer and nothing else was reclaimed). This is the running version; its effect
+     under pressure has no written test result yet.
+   - Switches: `debug.xegfx_shrink` (default 1, 0 stops new evictions), stats in `debug.xegfx_shrink_stats`.
 
 ## Boot-args used on this machine (OCXE profile)
 

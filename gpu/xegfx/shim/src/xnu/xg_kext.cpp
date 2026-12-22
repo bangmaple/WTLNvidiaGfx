@@ -2095,6 +2095,39 @@ xegfx_shmem_t_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 }
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_shmem_t, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
     xegfx_shmem_t_sysctl, "A", "fresh shmem pages: time per stage (get_pages, grab, IOKit, setup, zero, insert, cond_resched)");
+/* xegfx-shrink-20261222: pressure-driven BO shrinker (fbsd/xg_vm.c swap store, xkpi i915_gem_shrinker.c pass) */
+extern "C" int xg_shrink_enable;
+extern "C" volatile unsigned long xg_shrink_store_bytes, xg_shrink_st_objs, xg_shrink_st_freed, xg_shrink_st_zero,
+    xg_shrink_st_stored, xg_shrink_st_restored, xg_shrink_st_busy, xg_shrink_st_wired, xg_shrink_st_nostore,
+    xg_shrink_st_discarded, xg_shrink_st_kept;
+extern "C" volatile unsigned long xg_shrink_passes, xg_shrink_scanned, xg_shrink_released, xg_shrink_wakeups,
+    xg_shrink_errors;
+extern "C" volatile int xg_shrink_level, xg_shrink_thread;
+extern "C" const char xg_shrink_marker[];
+extern "C" int xg_vm_pressure_raw(int wait, int cur);
+SYSCTL_INT(_debug, OID_AUTO, xegfx_shrink, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_shrink_enable, 0,
+    "xegfx-shrink-20261222: 1 = on memory pressure warning+ evict idle GPU buffers to pageable memory (default), 0 = off");
+static int
+xegfx_shrink_stats_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	char buf[900];
+	int n = snprintf(buf, sizeof buf,
+	    "%s: enable %d, thread %d, level %d (raw now %d), wakeups %lu, passes %lu, scanned %lu pages, released %lu pages, "
+	    "errors %lu\nswapout: objects %lu, freed %lu pages (zero %lu, stored %lu), skipped busy %lu, wired %lu, "
+	    "kept %lu, no store %lu\nrestored %lu pages, discarded %lu, store %lu KB live",
+	    xg_shrink_marker, xg_shrink_enable, xg_shrink_thread, xg_shrink_level, xg_vm_pressure_raw(0, 0),
+	    xg_shrink_wakeups, xg_shrink_passes, xg_shrink_scanned, xg_shrink_released, xg_shrink_errors,
+	    xg_shrink_st_objs, xg_shrink_st_freed, xg_shrink_st_zero, xg_shrink_st_stored, xg_shrink_st_busy,
+	    xg_shrink_st_wired, xg_shrink_st_kept, xg_shrink_st_nostore, xg_shrink_st_restored, xg_shrink_st_discarded,
+	    xg_shrink_store_bytes / 1024);
+	if (n < 0)
+		return EIO;
+	if (n >= (int)sizeof buf)
+		n = (int)sizeof buf - 1;
+	return SYSCTL_OUT(req, buf, (size_t)n + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_shrink_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_shrink_stats_sysctl, "A", "xegfx-shrink-20261222: pressure shrinker counters (read-only)");
 /*
  * core19: runtime gate for PSR.  Writes display->params.enable_psr (0 off, 1 PSR1, 2 PSR2); i915 reads it only in
  * intel_psr_compute_config, so it takes effect at the NEXT modeset (K3 mode change).  Default is the seeded value (0).
@@ -2264,6 +2297,8 @@ static struct sysctl_oid *const gOids[] = {
 	&sysctl__debug_xegfx_cond_resched,
 	&sysctl__debug_xegfx_shmem_zcheck,
 	&sysctl__debug_xegfx_shmem_t,
+	&sysctl__debug_xegfx_shrink,
+	&sysctl__debug_xegfx_shrink_stats,
 	&sysctl__debug_xegfx_shmem_contig,
 	&sysctl__debug_xegfx_shmem_memset,
 	&sysctl__debug_xegfx_shmem_pool,
@@ -2719,11 +2754,42 @@ xg_boot_sysctl_read(const char *name)
 	return v;
 }
 
+/*
+ * xegfx-shrink-20261222: the kernel's memorystatus pressure level through the mach KPI.  core18 read
+ * kern.memorystatus_vm_pressure_level with in-kernel sysctlbyname(), which fails: debug.xegfx_shmem_t showed
+ * "pressure level -1" on the live system, so the pool never drained on pressure.  mach_vm_pressure_level_monitor
+ * (com.apple.kpi.mach) with wait FALSE returns memorystatus_vm_pressure_level (0 normal, 1 warning, 2 urgent,
+ * 3 critical); with wait TRUE it blocks (interruptible) until the level differs from *level
+ * (xnu osfmk/vm/vm_pageout.c).
+ */
+extern "C" kern_return_t mach_vm_pressure_level_monitor(boolean_t wait_for_pressure, unsigned int *pressure_level);
+
+/* raw level 0..3, -1 on error; wait != 0 blocks until it differs from *level's value */
+extern "C" int
+xg_vm_pressure_raw(int wait, int cur)
+{
+	unsigned int lvl = cur < 0 || cur > 3 ? 0 : (unsigned int)cur;
+
+	if (mach_vm_pressure_level_monitor(wait ? TRUE : FALSE, &lvl) != KERN_SUCCESS)
+		return -1;
+	return (int)lvl;
+}
+
 /* gpu-kernel-core18: the shmem pool's tick (fbsd/xg_vm.c, thread call, no lock held): 1 normal, 2 warn, 4 critical */
 extern "C" int
 xg_vm_pressure_level(void)
 {
-	return xg_boot_sysctl_read("kern.memorystatus_vm_pressure_level");
+	switch (xg_vm_pressure_raw(0, 0)) {
+	case 0:
+		return 1;
+	case 1:
+	case 2:
+		return 2;
+	case 3:
+		return 4;
+	default:
+		return -1;
+	}
 }
 
 static int

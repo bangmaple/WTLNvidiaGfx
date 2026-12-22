@@ -1099,6 +1099,109 @@ vm_page_valid(vm_page_t m)
 		atomic_set_8((volatile uint8_t *)&m->valid, VM_PAGE_BITS_ALL);
 }
 
+/*
+ * xegfx-shrink-20261222 (0.0.56): a swap store for shmem (OBJT_SWAP) objects.  Shim pages are wired IOKit memory
+ * for as long as they sit in an object, put_pages or not, so i915's shrinker could never give memory back.  Under
+ * macOS memory pressure i915_gem_shrink() (xkpi overlay i915_gem_shrinker.c, XG_SHRINK_SWAP passes only) puts an
+ * idle BO's pages and hands its object to xg_vm_object_swapout(): each unwired page is copied into pageable kernel
+ * memory (IOMallocPageable: XNU compresses or swaps it) unless it is all zero, then freed.  Any later insert of a
+ * page at a stored index (get_pages -> vm_page_grab_valid) copies it back (xg_vm_swap_in).  The store hangs off
+ * un_pager.swp.swp_priv, which nothing else in the shim uses; no store = one NULL test per insert.
+ */
+struct xg_vm_swap {
+	char		*kva;		/* IOMallocPageable, len bytes: ptoa(object size) */
+	vm_size_t	len;
+	u_long		nstored;	/* bits set */
+	uint64_t	bits[];		/* one per page index */
+};
+#define	XG_SHRINK_STORE_MAX	(1ul << 30)	/* all stores; the IOKit pageable map is 4 GB, shared */
+#define	XG_SHRINK_OBJ_MAX	(256ul << 20)	/* one store: IOMallocPageable takes up to 512 MB */
+extern void *IOMallocPageable(vm_size_t size, vm_size_t alignment);
+extern void IOFreePageable(void *address, vm_size_t size);
+int xg_shrink_enable = 1;			/* debug.xegfx_shrink */
+volatile u_long xg_shrink_store_bytes;		/* live store VA */
+volatile u_long xg_shrink_st_objs, xg_shrink_st_freed, xg_shrink_st_zero, xg_shrink_st_stored, xg_shrink_st_restored,
+    xg_shrink_st_busy, xg_shrink_st_wired, xg_shrink_st_nostore, xg_shrink_st_discarded, xg_shrink_st_kept;
+const char xg_shrink_marker[] __attribute__((used)) = "xegfx-shrink-20261222";
+
+/* the i915 shrinker asks before it puts a BO's pages, so a full store does not cost a refault for nothing */
+bool
+xg_vm_swap_room(u_long bytes)
+{
+	return (xg_shrink_enable && bytes != 0 && bytes <= XG_SHRINK_OBJ_MAX &&
+	    xg_shrink_store_bytes + bytes <= XG_SHRINK_STORE_MAX);
+}
+
+static inline bool
+xg_vm_swap_test(struct xg_vm_swap *sw, vm_pindex_t i)
+{
+	return ((sw->bits[i / 64] & (1ull << (i % 64))) != 0);
+}
+
+/* the object is write locked (or dying); frees the store */
+static void
+xg_vm_swap_free(vm_object_t object)
+{
+	struct xg_vm_swap *sw = object->un_pager.swp.swp_priv;
+
+	if (sw == NULL)
+		return;
+	object->un_pager.swp.swp_priv = NULL;
+	IOFreePageable(sw->kva, sw->len);
+	atomic_subtract_long(&xg_shrink_store_bytes, sw->len);
+	free(sw, M_XGVM);
+}
+
+/* object write locked: m was just inserted at m->pindex; bring its stored contents back */
+static void
+xg_vm_swap_in(vm_page_t m, vm_object_t object)
+{
+	struct xg_vm_swap *sw = object->un_pager.swp.swp_priv;
+	vm_pindex_t i = m->pindex;
+
+	if (i >= object->size || !xg_vm_swap_test(sw, i))
+		return;
+	memcpy(PHYS_TO_DMAP(VM_PAGE_TO_PHYS(m)), sw->kva + ptoa(i), PAGE_SIZE);	/* may fault the store in */
+	sw->bits[i / 64] &= ~(1ull << (i % 64));
+	m->flags &= ~PG_ZERO;
+	m->valid = VM_PAGE_BITS_ALL;	/* xg_vm_grab_valid / vm_page_grab_iter zero only pages not valid */
+	m->dirty = VM_PAGE_BITS_ALL;
+	atomic_add_long(&xg_shrink_st_restored, 1);
+	if (--sw->nstored == 0)
+		xg_vm_swap_free(object);
+}
+
+/* object write locked: drop stored pages in [start, end) (end 0 = to the end), as vm_object_page_remove does */
+static void
+xg_vm_swap_discard(vm_object_t object, vm_pindex_t start, vm_pindex_t end)
+{
+	struct xg_vm_swap *sw = object->un_pager.swp.swp_priv;
+	vm_pindex_t i;
+
+	if (end == 0 || end > object->size)
+		end = object->size;
+	for (i = start; i < end && sw->nstored != 0; i++)
+		if (xg_vm_swap_test(sw, i)) {
+			sw->bits[i / 64] &= ~(1ull << (i % 64));
+			sw->nstored--;
+			atomic_add_long(&xg_shrink_st_discarded, 1);
+		}
+	if (sw->nstored == 0)
+		xg_vm_swap_free(object);
+}
+
+static bool
+xg_vm_page_is_zero(const void *p)
+{
+	const uint64_t *w = p;
+	u_int i;
+
+	for (i = 0; i < PAGE_SIZE / sizeof(*w); i += 4)
+		if ((w[i] | w[i + 1] | w[i + 2] | w[i + 3]) != 0)
+			return (false);
+	return (true);
+}
+
 /* ---- pages in objects ---- */
 static void
 xg_vm_insert_done(vm_page_t m, vm_object_t object)
@@ -1106,6 +1209,8 @@ xg_vm_insert_done(vm_page_t m, vm_object_t object)
 	object->resident_page_count++;
 	if ((object->flags & OBJ_UNMANAGED) == 0 && (m->flags & PG_FICTITIOUS) == 0)
 		m->oflags &= ~VPO_UNMANAGED;
+	if (object->type == OBJT_SWAP && __predict_false(object->un_pager.swp.swp_priv != NULL))
+		xg_vm_swap_in(m, object);
 }
 
 static void
@@ -1344,8 +1449,8 @@ vm_page_grab_iter(vm_object_t object, vm_pindex_t pindex, int allocflags, struct
 			return (NULL);
 		m = xg_vm_alloc_obj(object, pindex, xg_vm_grab_pflags(allocflags), pages);
 		if (m != NULL) {
-			if ((allocflags & VM_ALLOC_ZERO) != 0 && (m->flags & PG_ZERO) == 0)
-				pmap_zero_page(m);
+			if ((allocflags & VM_ALLOC_ZERO) != 0 && (m->flags & PG_ZERO) == 0 && !vm_page_all_valid(m))
+				pmap_zero_page(m);	/* xegfx-shrink-20261222: not a page restored from the swap store */
 			break;
 		}
 		if ((allocflags & (VM_ALLOC_NOWAIT | VM_ALLOC_WAITFAIL)) != 0)
@@ -1632,9 +1737,12 @@ xg_vm_grab_valid(vm_page_t *mp, vm_object_t object, vm_pindex_t pindex, int allo
 		if ((m = xg_vm_alloc_shmem(object, pindex, pflags, &pages)) != NULL)
 			break;
 	}
-	if ((m->flags & PG_ZERO) == 0)
-		pmap_zero_page(m);
-	m->valid = VM_PAGE_BITS_ALL;
+	/* xegfx-shrink-20261222: a page xg_vm_swap_in() restored on insert is already valid; zero only the others */
+	if (!vm_page_all_valid(m)) {
+		if ((m->flags & PG_ZERO) == 0)
+			pmap_zero_page(m);
+		m->valid = VM_PAGE_BITS_ALL;
+	}
 out:
 	if ((allocflags & VM_ALLOC_WIRED) != 0)
 		xg_vm_wire(m);
@@ -1692,11 +1800,112 @@ restart:
 	VM_OBJECT_WUNLOCK(obj);
 }
 
+/*
+ * xegfx-shrink-20261222: move a shmem object's unwired pages into its swap store and free them.  The caller (i915
+ * shrinker, XG_SHRINK_SWAP pass) holds the BO's dma_resv and has just put the BO's pages, so no get_pages can run;
+ * a page still wired or busy (somebody else uses it) stays.  Returns pages freed; *zero and *stored split them.
+ * Sleeps (IOMallocPageable, faults on the store); never called with a spin lock or in a critical section.
+ */
+u_long
+xg_vm_object_swapout(vm_object_t object, u_long *zero_out, u_long *stored_out)
+{
+	struct pctrie_iter pages;
+	struct xg_vm_swap *sw, *nsw = NULL;
+	u_long freed = 0, zero = 0, stored = 0, busy = 0, wired = 0, kept = 0, nw;
+	vm_size_t len;
+	char *kva;
+	void *src;
+	vm_page_t m;
+
+	*zero_out = *stored_out = 0;
+	if (!xg_shrink_enable || object == NULL || object->type != OBJT_SWAP || (object->flags & OBJ_SWAP) == 0)
+		return (0);
+	VM_OBJECT_WLOCK(object);
+	if (object->memattr != VM_MEMATTR_DEFAULT || object->resident_page_count == 0) {
+		VM_OBJECT_WUNLOCK(object);
+		return (0);
+	}
+	if (object->un_pager.swp.swp_priv == NULL) {
+		len = ptoa(object->size);
+		nw = howmany(object->size, 64);
+		VM_OBJECT_WUNLOCK(object);
+		if (len == 0 || len > XG_SHRINK_OBJ_MAX || xg_shrink_store_bytes + len > XG_SHRINK_STORE_MAX ||
+		    (kva = IOMallocPageable(len, PAGE_SIZE)) == NULL) {
+			atomic_add_long(&xg_shrink_st_nostore, 1);
+			return (0);
+		}
+		atomic_add_long(&xg_shrink_store_bytes, len);
+		nsw = malloc(sizeof(*nsw) + nw * sizeof(nsw->bits[0]), M_XGVM, M_WAITOK | M_ZERO);
+		nsw->kva = kva;
+		nsw->len = len;
+		VM_OBJECT_WLOCK(object);
+		if (object->un_pager.swp.swp_priv == NULL) {
+			object->un_pager.swp.swp_priv = nsw;
+			nsw = NULL;
+		}
+	}
+	sw = object->un_pager.swp.swp_priv;
+	vm_page_iter_init(&pages, object);
+	VM_RADIX_FOREACH(m, &pages) {
+		if (vm_page_wired(m) || (m->oflags & XG_VPO_USERHOLD) != 0 ||
+		    (m->flags & (PG_FICTITIOUS | PG_NOFREE)) != 0 || m->pindex >= object->size) {
+			wired++;
+			continue;
+		}
+		if (!xg_vm_tryxbusy(m)) {
+			busy++;
+			continue;
+		}
+		if (vm_page_wired(m)) {		/* wired before the busy: leave it */
+			vm_page_xunbusy(m);
+			wired++;
+			continue;
+		}
+		if (!vm_page_none_valid(m)) {
+			src = PHYS_TO_DMAP(VM_PAGE_TO_PHYS(m));
+			if (xg_vm_page_is_zero(src))
+				zero++;
+			else {
+				memcpy(sw->kva + ptoa(m->pindex), src, PAGE_SIZE);
+				sw->bits[m->pindex / 64] |= 1ull << (m->pindex % 64);
+				sw->nstored++;
+				stored++;
+			}
+		}
+		/* contents are safe in the store (or zero): the page leaves the object, its last reference frees it */
+		if (vm_page_iter_remove(&pages, m)) {
+			vm_page_free(m);
+			freed++;
+		} else
+			kept++;
+	}
+	if (sw->nstored == 0)
+		xg_vm_swap_free(object);
+	VM_OBJECT_WUNLOCK(object);
+	if (nsw != NULL) {		/* lost a race with another swapout of this object */
+		IOFreePageable(nsw->kva, nsw->len);
+		atomic_subtract_long(&xg_shrink_store_bytes, nsw->len);
+		free(nsw, M_XGVM);
+	}
+	atomic_add_long(&xg_shrink_st_objs, 1);
+	atomic_add_long(&xg_shrink_st_freed, freed);
+	atomic_add_long(&xg_shrink_st_zero, zero);
+	atomic_add_long(&xg_shrink_st_stored, stored);
+	atomic_add_long(&xg_shrink_st_busy, busy);
+	atomic_add_long(&xg_shrink_st_wired, wired);
+	atomic_add_long(&xg_shrink_st_kept, kept);
+	*zero_out = zero;
+	*stored_out = stored;
+	return (freed);
+}
+
 static void
 xg_vm_object_destroy(vm_object_t obj)
 {
 	if ((obj->type == OBJT_DEVICE || obj->type == OBJT_MGTDEVICE) && obj->un_pager.devp.ops != NULL)
 		obj->un_pager.devp.ops->cdev_pg_dtor(obj->un_pager.devp.handle);
+	if (obj->type == OBJT_SWAP && obj->un_pager.swp.swp_priv != NULL)
+		xg_vm_swap_free(obj);	/* xegfx-shrink-20261222: before the pages, so no insert can restore into a dying object */
 	xg_vm_object_free_pages(obj);
 	if (obj->type == OBJT_SG && obj->handle != NULL)
 		sglist_free(obj->handle);
@@ -1751,6 +1960,9 @@ vm_object_page_remove(vm_object_t object, vm_pindex_t start, vm_pindex_t end, in
 	vm_page_t p;
 
 	VM_OBJECT_ASSERT_WLOCKED(object);
+	/* xegfx-shrink-20261222: a truncate or purge drops stored contents too (CLEANONLY keeps dirty data) */
+	if (object->type == OBJT_SWAP && object->un_pager.swp.swp_priv != NULL && (options & OBJPR_CLEANONLY) == 0)
+		xg_vm_swap_discard(object, start, end);
 	if (object->resident_page_count == 0)
 		return;
 	vm_page_iter_limit_init(&pages, object, end);

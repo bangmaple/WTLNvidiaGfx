@@ -29,3 +29,4 @@ intel_gt_pm.c                 # MIT; replaced by src/i915/ (HP patch 55: s2idle 
 i915_active.c                 # MIT; replaced by src/i915/i915_active.c (patch 58: active_instance allocates before tree_lock, not GFP_ATOMIC under it)
 intel_dmc.c                   # MIT; replaced by src/i915/ (XeGfx core19c: + xg_dmc_text(), the i915_dmc_info text for debug.xegfx_dc; the rest is drm-kmod unchanged)
 intel_gsc_uc.c               # MIT; replaced by src/i915/ (XeGfx core19c: no-MEI "GSC proxy handler failed to init" is gt_info, status unchanged)
+i915_gem_shrinker.c           # MIT; replaced by src/i915/ (xegfx-shrink-20261222: pressure thread + swap-store pass, XG_SHRINK_SWAP)

@@ -19,6 +19,6 @@ PY
 )
 FW=$(mktemp -d); trap 'rm -rf "$FW"' EXIT
 cp ~/src/xe-src/fw/LICENSE.i915 ~/src/xe-src/fw/mtl_guc_70.bin ~/src/xe-src/linux-firmware/i915/mtl_huc_gsc.bin \
-   ~/src/xe-src/linux-firmware/i915/mtl_gsc_1.bin "$FW/"
+   ~/src/xe-src/linux-firmware/i915/mtl_gsc_1.bin ~/src/xe-src/linux-firmware/i915/mtl_dmc.bin "$FW/"  # core19: mtl_dmc.bin (only trees whose link.sh lists it embed it)
 (cd "$X" && XEGFX_FW=$FW bash tools/link.sh > "$X/out/link-last.txt" 2>&1) || { tail -30 "$X/out/link-last.txt"; echo "link failed"; exit 1; }
 echo "sha: $(shasum -a 256 "$X/out/XeGfx.kext/Contents/MacOS/XeGfx" | cut -c1-64)"

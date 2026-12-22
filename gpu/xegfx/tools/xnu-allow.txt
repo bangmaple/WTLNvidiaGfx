@@ -70,3 +70,5 @@ thread_wakeup_prim
 timevaladd
 vprintf
 vsnprintf
+IOMallocPageable
+IOFreePageable

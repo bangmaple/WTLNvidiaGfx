@@ -472,7 +472,7 @@ i915_gem_shrinker_vmap(struct notifier_block *nb, unsigned long event, void *ptr
 /*
  * xegfx-shrink-20261222: the pressure thread.  Sleeps in mach_vm_pressure_level_monitor(TRUE) until the kernel's
  * memorystatus level changes (no polling at normal level); at warning (1) or worse runs one bounded pass, then
- * re-checks every 10 s while the level stays raised.  BOUND|UNBOUND without ACTIVE: idle VMAs only, no GPU wait,
+ * waits for the next change (a higher level runs one more pass; 20261222c).  BOUND|UNBOUND without ACTIVE: idle VMAs only, no GPU wait,
  * dma_resv trylock only (the same walk as the Linux shrinker's scan callback).  XeGfx never unloads after bring-up
  * (_stop refuses once a stage ran), and the shrinker registers during bring-up, so the thread lives as long as
  * the kernel; i915 unregistering only detaches it (xg_shrink_i915 under xg_shrink_mtx).
@@ -501,7 +501,7 @@ static void xg_shrink_pass(int level)
 
 static int xg_shrink_main(void *arg)
 {
-	int level = xg_vm_pressure_raw(0, 0), n, fails = 0;
+	int level = xg_vm_pressure_raw(0, 0), n, fails = 0, done = 0;
 
 	(void)arg;
 	xg_shrink_thread = 1;
@@ -511,11 +511,15 @@ static int xg_shrink_main(void *arg)
 			return 0;
 		}
 		xg_shrink_level = level;
-		if (level >= 1 && level <= 3) {
+		/*
+		 * xegfx-shrink-20261222c: one pass per rise of the level, not one every 10 s while it stays raised.
+		 * What the first pass left is busy or hot, so repeat passes only cycled restored BOs out and back in.
+		 */
+		if (level <= 0)
+			done = 0;
+		else if (level <= 3 && level > done) {
 			xg_shrink_pass(level);
-			msleep(10000);
-			level = xg_vm_pressure_raw(0, 0);
-			continue;
+			done = level;
 		}
 		n = xg_vm_pressure_raw(1, level < 0 ? 0 : level);	/* blocks until the level changes */
 		if (n < 0) {

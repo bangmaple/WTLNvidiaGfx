@@ -1126,12 +1126,14 @@ volatile u_long xg_shrink_store_bytes;		/* live store VA */
  * (0.0.56 measured a 128 MB BO restored right after its swapout, ~40% of all stored pages refaulted): the next
  * passes skip it instead of copying it out and back again.  The store record (no VA) stays on the object after
  * its last page comes back so the time survives; it goes with the object.
+ * xegfx-shrink-20261222c: the 120 s window was not enough: 0.0.57 under a held warning level evicted the same BOs
+ * again every 10 s pass once the window ran out (73% of stored pages restored).  A BO the GPU read back once is in
+ * a working set the shrinker cannot see (no ACTIVE VMA at pass time), so it stays resident until it is freed.
  */
-#define	XG_SHRINK_HOT_NS	(120ull * 1000000000ull)
-volatile u_long xg_shrink_st_hot;		/* swapout candidates skipped: restored too recently */
+volatile u_long xg_shrink_st_hot;		/* swapout candidates skipped: restored before */
 volatile u_long xg_shrink_st_objs, xg_shrink_st_freed, xg_shrink_st_zero, xg_shrink_st_stored, xg_shrink_st_restored,
     xg_shrink_st_busy, xg_shrink_st_wired, xg_shrink_st_nostore, xg_shrink_st_discarded, xg_shrink_st_kept;
-const char xg_shrink_marker[] __attribute__((used)) = "xegfx-shrink-20261222b";
+const char xg_shrink_marker[] __attribute__((used)) = "xegfx-shrink-20261222c";
 
 /* the i915 shrinker asks before it puts a BO's pages, so a full store does not cost a refault for nothing */
 bool
@@ -1176,13 +1178,9 @@ bool
 xg_vm_object_hot(vm_object_t object)
 {
 	struct xg_vm_swap *sw;
-	uint64_t t, hot;
 
 	if (object == NULL || object->type != OBJT_SWAP || (sw = object->un_pager.swp.swp_priv) == NULL ||
-	    (t = sw->last_in) == 0)
-		return (false);
-	nanoseconds_to_absolutetime(XG_SHRINK_HOT_NS, &hot);
-	if (mach_absolute_time() - t >= hot)
+	    sw->last_in == 0)
 		return (false);
 	atomic_add_long(&xg_shrink_st_hot, 1);
 	return (true);

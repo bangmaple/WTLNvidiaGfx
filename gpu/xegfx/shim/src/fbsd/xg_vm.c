@@ -1133,7 +1133,7 @@ volatile u_long xg_shrink_store_bytes;		/* live store VA */
 volatile u_long xg_shrink_st_hot;		/* swapout candidates skipped: restored before */
 volatile u_long xg_shrink_st_objs, xg_shrink_st_freed, xg_shrink_st_zero, xg_shrink_st_stored, xg_shrink_st_restored,
     xg_shrink_st_busy, xg_shrink_st_wired, xg_shrink_st_nostore, xg_shrink_st_discarded, xg_shrink_st_kept;
-const char xg_shrink_marker[] __attribute__((used)) = "xegfx-shrink-20261222c";
+const char xg_shrink_marker[] __attribute__((used)) = "xegfx-shrink-20261222d";
 
 /* the i915 shrinker asks before it puts a BO's pages, so a full store does not cost a refault for nothing */
 bool

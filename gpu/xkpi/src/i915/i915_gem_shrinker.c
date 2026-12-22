@@ -41,6 +41,7 @@ extern bool xg_vm_object_hot(vm_object_t object);	/* 20261222b: restored within 
 extern int xg_vm_pressure_raw(int wait, int cur);
 volatile u_long xg_shrink_passes, xg_shrink_scanned, xg_shrink_released, xg_shrink_wakeups, xg_shrink_errors;
 volatile int xg_shrink_level = -1, xg_shrink_thread;
+extern volatile u_long xg_shrink_st_objs;	/* xg_vm.c: BOs put in the store */
 
 static bool xg_shrink_swappable(struct drm_i915_gem_object *obj)
 {
@@ -512,14 +513,25 @@ static int xg_shrink_main(void *arg)
 		}
 		xg_shrink_level = level;
 		/*
-		 * xegfx-shrink-20261222c: one pass per rise of the level, not one every 10 s while it stays raised.
-		 * What the first pass left is busy or hot, so repeat passes only cycled restored BOs out and back in.
+		 * xegfx-shrink-20261222d: one pass per rise of the level, then one every 10 s while it stays raised as
+		 * long as the last pass put a new BO in the store.  A restored BO is hot for good (xg_vm_object_hot), so
+		 * repeats never cycle one BO twice; 0.0.58 stopped after a first pass that only hit a hot 128 MB BO.
 		 */
 		if (level <= 0)
 			done = 0;
-		else if (level <= 3 && level > done) {
-			xg_shrink_pass(level);
-			done = level;
+		else if (level <= 3) {
+			u_long objs = xg_shrink_st_objs;
+
+			if (level > done || done > 0) {
+				xg_shrink_pass(level);
+				done = xg_shrink_st_objs != objs ? level : -1;	/* -1: raised, nothing left to take */
+			}
+			if (done > 0) {
+				msleep(10000);
+				n = xg_vm_pressure_raw(0, 0);
+				level = n < 0 ? level : n;
+				continue;
+			}
 		}
 		n = xg_vm_pressure_raw(1, level < 0 ? 0 : level);	/* blocks until the level changes */
 		if (n < 0) {

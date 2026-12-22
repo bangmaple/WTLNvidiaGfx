@@ -1112,6 +1112,7 @@ struct xg_vm_swap {
 	char		*kva;		/* IOMallocPageable, len bytes: ptoa(object size) */
 	vm_size_t	len;
 	u_long		nstored;	/* bits set */
+	uint64_t	last_in;	/* xegfx-shrink-20261222b: mach_absolute_time of the latest restore (0 = none) */
 	uint64_t	bits[];		/* one per page index */
 };
 #define	XG_SHRINK_STORE_MAX	(1ul << 30)	/* all stores; the IOKit pageable map is 4 GB, shared */
@@ -1120,9 +1121,17 @@ extern void *IOMallocPageable(vm_size_t size, vm_size_t alignment);
 extern void IOFreePageable(void *address, vm_size_t size);
 int xg_shrink_enable = 1;			/* debug.xegfx_shrink */
 volatile u_long xg_shrink_store_bytes;		/* live store VA */
+/*
+ * xegfx-shrink-20261222b: an object whose stored pages came back within XG_SHRINK_HOT_NS is in active GPU use
+ * (0.0.56 measured a 128 MB BO restored right after its swapout, ~40% of all stored pages refaulted): the next
+ * passes skip it instead of copying it out and back again.  The store record (no VA) stays on the object after
+ * its last page comes back so the time survives; it goes with the object.
+ */
+#define	XG_SHRINK_HOT_NS	(120ull * 1000000000ull)
+volatile u_long xg_shrink_st_hot;		/* swapout candidates skipped: restored too recently */
 volatile u_long xg_shrink_st_objs, xg_shrink_st_freed, xg_shrink_st_zero, xg_shrink_st_stored, xg_shrink_st_restored,
     xg_shrink_st_busy, xg_shrink_st_wired, xg_shrink_st_nostore, xg_shrink_st_discarded, xg_shrink_st_kept;
-const char xg_shrink_marker[] __attribute__((used)) = "xegfx-shrink-20261222";
+const char xg_shrink_marker[] __attribute__((used)) = "xegfx-shrink-20261222b";
 
 /* the i915 shrinker asks before it puts a BO's pages, so a full store does not cost a refault for nothing */
 bool
@@ -1138,7 +1147,18 @@ xg_vm_swap_test(struct xg_vm_swap *sw, vm_pindex_t i)
 	return ((sw->bits[i / 64] & (1ull << (i % 64))) != 0);
 }
 
-/* the object is write locked (or dying); frees the store */
+/* object write locked: no page left in the store; give its VA back, keep the record (last_in) */
+static void
+xg_vm_swap_drop_kva(struct xg_vm_swap *sw)
+{
+	if (sw->kva == NULL)
+		return;
+	IOFreePageable(sw->kva, sw->len);
+	atomic_subtract_long(&xg_shrink_store_bytes, sw->len);
+	sw->kva = NULL;
+}
+
+/* the object is write locked (or dying); frees the store and its record */
 static void
 xg_vm_swap_free(vm_object_t object)
 {
@@ -1147,9 +1167,25 @@ xg_vm_swap_free(vm_object_t object)
 	if (sw == NULL)
 		return;
 	object->un_pager.swp.swp_priv = NULL;
-	IOFreePageable(sw->kva, sw->len);
-	atomic_subtract_long(&xg_shrink_store_bytes, sw->len);
+	xg_vm_swap_drop_kva(sw);
 	free(sw, M_XGVM);
+}
+
+/* unlocked peek by the i915 shrinker before it puts a BO's pages: stale reads only shift one pass */
+bool
+xg_vm_object_hot(vm_object_t object)
+{
+	struct xg_vm_swap *sw;
+	uint64_t t, hot;
+
+	if (object == NULL || object->type != OBJT_SWAP || (sw = object->un_pager.swp.swp_priv) == NULL ||
+	    (t = sw->last_in) == 0)
+		return (false);
+	nanoseconds_to_absolutetime(XG_SHRINK_HOT_NS, &hot);
+	if (mach_absolute_time() - t >= hot)
+		return (false);
+	atomic_add_long(&xg_shrink_st_hot, 1);
+	return (true);
 }
 
 /* object write locked: m was just inserted at m->pindex; bring its stored contents back */
@@ -1159,7 +1195,7 @@ xg_vm_swap_in(vm_page_t m, vm_object_t object)
 	struct xg_vm_swap *sw = object->un_pager.swp.swp_priv;
 	vm_pindex_t i = m->pindex;
 
-	if (i >= object->size || !xg_vm_swap_test(sw, i))
+	if (sw->kva == NULL || i >= object->size || !xg_vm_swap_test(sw, i))
 		return;
 	memcpy(PHYS_TO_DMAP(VM_PAGE_TO_PHYS(m)), sw->kva + ptoa(i), PAGE_SIZE);	/* may fault the store in */
 	sw->bits[i / 64] &= ~(1ull << (i % 64));
@@ -1167,8 +1203,9 @@ xg_vm_swap_in(vm_page_t m, vm_object_t object)
 	m->valid = VM_PAGE_BITS_ALL;	/* xg_vm_grab_valid / vm_page_grab_iter zero only pages not valid */
 	m->dirty = VM_PAGE_BITS_ALL;
 	atomic_add_long(&xg_shrink_st_restored, 1);
+	sw->last_in = mach_absolute_time();
 	if (--sw->nstored == 0)
-		xg_vm_swap_free(object);
+		xg_vm_swap_drop_kva(sw);
 }
 
 /* object write locked: drop stored pages in [start, end) (end 0 = to the end), as vm_object_page_remove does */
@@ -1187,7 +1224,7 @@ xg_vm_swap_discard(vm_object_t object, vm_pindex_t start, vm_pindex_t end)
 			atomic_add_long(&xg_shrink_st_discarded, 1);
 		}
 	if (sw->nstored == 0)
-		xg_vm_swap_free(object);
+		xg_vm_swap_drop_kva(sw);
 }
 
 static bool
@@ -1811,6 +1848,7 @@ xg_vm_object_swapout(vm_object_t object, u_long *zero_out, u_long *stored_out)
 {
 	struct pctrie_iter pages;
 	struct xg_vm_swap *sw, *nsw = NULL;
+	char *nkva = NULL;
 	u_long freed = 0, zero = 0, stored = 0, busy = 0, wired = 0, kept = 0, nw;
 	vm_size_t len;
 	char *kva;
@@ -1825,7 +1863,8 @@ xg_vm_object_swapout(vm_object_t object, u_long *zero_out, u_long *stored_out)
 		VM_OBJECT_WUNLOCK(object);
 		return (0);
 	}
-	if (object->un_pager.swp.swp_priv == NULL) {
+	sw = object->un_pager.swp.swp_priv;
+	if (sw == NULL || sw->kva == NULL) {	/* no store, or a record whose pages all came back (20261222b) */
 		len = ptoa(object->size);
 		nw = howmany(object->size, 64);
 		VM_OBJECT_WUNLOCK(object);
@@ -1839,12 +1878,30 @@ xg_vm_object_swapout(vm_object_t object, u_long *zero_out, u_long *stored_out)
 		nsw->kva = kva;
 		nsw->len = len;
 		VM_OBJECT_WLOCK(object);
-		if (object->un_pager.swp.swp_priv == NULL) {
+		sw = object->un_pager.swp.swp_priv;
+		if (sw == NULL) {
 			object->un_pager.swp.swp_priv = nsw;
+			nsw = NULL;
+		} else if (sw->kva == NULL && sw->len == len) {
+			sw->kva = nsw->kva;	/* the record keeps last_in; the VA moves over, accounting unchanged */
+			nkva = nsw->kva;
+		}
+		if (nkva != NULL) {
+			free(nsw, M_XGVM);
 			nsw = NULL;
 		}
 	}
 	sw = object->un_pager.swp.swp_priv;
+	if (sw->kva == NULL) {			/* raced: size changed under us; give up this object */
+		VM_OBJECT_WUNLOCK(object);
+		if (nsw != NULL) {
+			IOFreePageable(nsw->kva, nsw->len);
+			atomic_subtract_long(&xg_shrink_store_bytes, nsw->len);
+			free(nsw, M_XGVM);
+		}
+		atomic_add_long(&xg_shrink_st_nostore, 1);
+		return (0);
+	}
 	vm_page_iter_init(&pages, object);
 	VM_RADIX_FOREACH(m, &pages) {
 		if (vm_page_wired(m) || (m->oflags & XG_VPO_USERHOLD) != 0 ||
@@ -1880,7 +1937,7 @@ xg_vm_object_swapout(vm_object_t object, u_long *zero_out, u_long *stored_out)
 			kept++;
 	}
 	if (sw->nstored == 0)
-		xg_vm_swap_free(object);
+		xg_vm_swap_drop_kva(sw);
 	VM_OBJECT_WUNLOCK(object);
 	if (nsw != NULL) {		/* lost a race with another swapout of this object */
 		IOFreePageable(nsw->kva, nsw->len);

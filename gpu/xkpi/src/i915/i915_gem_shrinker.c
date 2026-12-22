@@ -37,6 +37,7 @@
 extern int xg_shrink_enable;
 extern u_long xg_vm_object_swapout(vm_object_t object, u_long *zero, u_long *stored);
 extern bool xg_vm_swap_room(u_long bytes);
+extern bool xg_vm_object_hot(vm_object_t object);	/* 20261222b: restored within the last 120 s */
 extern int xg_vm_pressure_raw(int wait, int cur);
 volatile u_long xg_shrink_passes, xg_shrink_scanned, xg_shrink_released, xg_shrink_wakeups, xg_shrink_errors;
 volatile int xg_shrink_level = -1, xg_shrink_thread;
@@ -46,7 +47,7 @@ static bool xg_shrink_swappable(struct drm_i915_gem_object *obj)
 	return READ_ONCE(xg_shrink_enable) && obj->mm.madv == I915_MADV_WILLNEED && obj->base.filp != NULL &&
 	    obj->base.filp->f_shmem != NULL && i915_gem_object_has_struct_page(obj) &&
 	    !i915_gem_object_is_userptr(obj) && obj->base.import_attach == NULL && obj->base.dma_buf == NULL &&
-	    xg_vm_swap_room(obj->base.size);
+	    xg_vm_swap_room(obj->base.size) && !xg_vm_object_hot(obj->base.filp->f_shmem);
 }
 
 static bool swap_available(void)

@@ -2099,7 +2099,7 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_shmem_t, CTLTYPE_STRING | CTLFLAG_RD | CTLFL
 extern "C" int xg_shrink_enable;
 extern "C" volatile unsigned long xg_shrink_store_bytes, xg_shrink_st_objs, xg_shrink_st_freed, xg_shrink_st_zero,
     xg_shrink_st_stored, xg_shrink_st_restored, xg_shrink_st_busy, xg_shrink_st_wired, xg_shrink_st_nostore,
-    xg_shrink_st_discarded, xg_shrink_st_kept;
+    xg_shrink_st_discarded, xg_shrink_st_kept, xg_shrink_st_hot;
 extern "C" volatile unsigned long xg_shrink_passes, xg_shrink_scanned, xg_shrink_released, xg_shrink_wakeups,
     xg_shrink_errors;
 extern "C" volatile int xg_shrink_level, xg_shrink_thread;
@@ -2114,11 +2114,12 @@ xegfx_shrink_stats_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *r
 	int n = snprintf(buf, sizeof buf,
 	    "%s: enable %d, thread %d, level %d (raw now %d), wakeups %lu, passes %lu, scanned %lu pages, released %lu pages, "
 	    "errors %lu\nswapout: objects %lu, freed %lu pages (zero %lu, stored %lu), skipped busy %lu, wired %lu, "
-	    "kept %lu, no store %lu\nrestored %lu pages, discarded %lu, store %lu KB live",
+	    "kept %lu, no store %lu, hot %lu\nrestored %lu pages, discarded %lu, store %lu KB live",
 	    xg_shrink_marker, xg_shrink_enable, xg_shrink_thread, xg_shrink_level, xg_vm_pressure_raw(0, 0),
 	    xg_shrink_wakeups, xg_shrink_passes, xg_shrink_scanned, xg_shrink_released, xg_shrink_errors,
 	    xg_shrink_st_objs, xg_shrink_st_freed, xg_shrink_st_zero, xg_shrink_st_stored, xg_shrink_st_busy,
-	    xg_shrink_st_wired, xg_shrink_st_kept, xg_shrink_st_nostore, xg_shrink_st_restored, xg_shrink_st_discarded,
+	    xg_shrink_st_wired, xg_shrink_st_kept, xg_shrink_st_nostore, xg_shrink_st_hot, xg_shrink_st_restored,
+	    xg_shrink_st_discarded,
 	    xg_shrink_store_bytes / 1024);
 	if (n < 0)
 		return EIO;

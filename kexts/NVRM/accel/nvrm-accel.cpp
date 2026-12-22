@@ -376,6 +376,7 @@ static unsigned int nvSurfMarkSeq(unsigned int id, bool pending, unsigned int se
 static bool nvSurfGpuEnabled(void);
 static void nvXeLockWatch(unsigned int id);
 static int nvXeLockSeeds(unsigned int id, task_t task, unsigned int *lockSeed, unsigned int *unlockSeed);
+static int nvXeLockCounts(unsigned int id, task_t task, unsigned int *roLocks, unsigned int *rwLocks);
 static int nvXeDcTest(unsigned int id, task_t task, uint64_t *out, unsigned int n);
 static int nvXePoCurrent(unsigned int id, task_t task, void *client);
 static unsigned long long nvXePoServiceWait(unsigned int timeoutMs);
@@ -552,6 +553,18 @@ public:
             unsigned int ls = 0, us = 0;
             if (!nvXeLockSeeds((unsigned int)a->scalarInput[0], current_task(), &ls, &us)) return kIOReturnNotFound;
             a->scalarOutput[0] = ls; a->scalarOutput[1] = us;
+            return kIOReturnSuccess;
+        }
+        // Selector 14 (screencap-garble-20261221): the CPU locks held on a surface the caller can see right now, read-only
+        // and write (IOSurface::lockSurface's counts, the ones nvXePoCurrent reads).  Selector 3's seeds move only on write
+        // locks; WindowServer takes a screenshot surface's lock read-only before it draws it.  Read-only, any process.
+        // xesnap asks it in WindowServer: a command buffer drawing into a locked surface waits until completed, because
+        // the page-off writeback of that surface ("copied out now") runs on the completion thread.
+        if (sel == 14) {
+            if (a->scalarInputCount != 1 || a->scalarOutputCount != 2) return kIOReturnBadArgument;
+            unsigned int ro = 0, rw = 0;
+            if (!nvXeLockCounts((unsigned int)a->scalarInput[0], current_task(), &ro, &rw)) return kIOReturnNotFound;
+            a->scalarOutput[0] = ro; a->scalarOutput[1] = rw;
             return kIOReturnSuccess;
         }
         // Selector 4 (§36.12): experiment -- attach an observer device cache of ours to a surface the caller can see and
@@ -5779,6 +5792,20 @@ static void *nvXeSurfRoot(void)
     m->release();
     if (r) gNVSVRoot = r;   // kept for the boot, as the surfvram path keeps it
     return gNVSVRoot;
+}
+static const char gXeLockCountMarker[] __attribute__((used)) = "xegfxaccel-0.1.31 sel14-lockcounts screencap-garble-20261221";
+static int nvXeLockCounts(unsigned int id, task_t task, unsigned int *roLocks, unsigned int *rwLocks)
+{
+    void *root = nvXeSurfRoot();
+    if (!root || !id || !task) return 0;
+    void *surf = _ZN13IOSurfaceRoot13lookupSurfaceEjP4task(root, id, task);
+    if (!surf) return 0;
+    // IOSurface::lockSurface: read-only locks held at +0x228, write locks at +0x22c (macOS 25G241, as nvXePoCurrent)
+    const uint32_t ro = *(volatile uint32_t *)((char *)surf + 0x228), rw = *(volatile uint32_t *)((char *)surf + 0x22c);
+    ((OSObject *)surf)->release();
+    if (ro >= 4096 || rw >= 4096) return 0;   // not the layout we know: say nothing
+    *roLocks = ro; *rwLocks = rw;
+    return 1;
 }
 static int nvXeLockSeeds(unsigned int id, task_t task, unsigned int *lockSeed, unsigned int *unlockSeed)
 {

@@ -1960,6 +1960,31 @@ xegfx_eb_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_eb, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
     xegfx_eb_sysctl, "A", "i915 execbuffer time per stage (sum/max us; maxes restart at every read)");
 
+/* gpu-audit-20261223: switches and counters of the three hot-path changes (fbsd/xg_lock.c) */
+extern "C" int xg_perf_fast;
+extern "C" unsigned long xg_fw_kicks, xg_fw_slept, xg_fw_timeouts, xg_pt_leaves, xg_pt_slow, xg_fl_pages, xg_fl_skipped,
+    xg_fl_t;
+SYSCTL_INT(_debug, OID_AUTO, xegfx_fast, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_perf_fast, 0,
+    "hot-path changes, bit mask: 1 early GT wake, 2 lock-free page lookup, 4 non-temporal zeroing");
+static int
+xegfx_fast_stats_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	char buf[512];
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(xg_fl_t, &ns);
+	int n = snprintf(buf, sizeof buf,
+	    "gpu-audit-20261223 fast 0x%x\n"
+	    "gt wake: early %lu, slept %lu, no ack %lu\n"
+	    "page lookup: %lu leaves, %lu locked lookups\n"
+	    "new-page flush: %lu pages flushed, %lu skipped, %llu us\n",
+	    xg_perf_fast, xg_fw_kicks, xg_fw_slept, xg_fw_timeouts, xg_pt_leaves, xg_pt_slow, xg_fl_pages, xg_fl_skipped,
+	    (unsigned long long)(ns / 1000));
+	return SYSCTL_OUT(req, buf, n + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_fast_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_fast_stats_sysctl, "A", "counters of the debug.xegfx_fast changes");
+
 /* §37.17: userptr holds (first pins of imported pages): count, pages, and where the time goes (fbsd/xg_vm.c) */
 extern "C" volatile unsigned long long xg_uhold_n, xg_uhold_pages, xg_uhold_t_total, xg_uhold_t_runs, xg_uhold_t_prepare,
     xg_uhold_t_physseg, xg_uhold_t_max, xg_uhold_new_runs, xg_uhold_shared, xg_unwire_pages, xg_unwire_t;
@@ -2197,7 +2222,7 @@ xegfx_psr_info_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 }
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_psr_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
     xegfx_psr_info_sysctl, "A", "PSR state and live PSR_STATUS (read-only)");
-static char xg_build_id[] = "core19c gpu-display-power-20261220 (core19b 383a1df0 + 70: debug.xegfx_dc (DC_STATE_EN/DMC counters/power wells), debug.xegfx_psr_info + xgPsrFlush PSR1 frontbuffer hook, GSC no-MEI proxy message demoted to info)";
+static char xg_build_id[] = "0.0.61 gpu-audit-20261223 (debug.xegfx_fast: early GT wake, lock-free page lookup, non-temporal zeroing) on 0.0.59; core19c gpu-display-power-20261220 (core19b 383a1df0 + 70: debug.xegfx_dc (DC_STATE_EN/DMC counters/power wells), debug.xegfx_psr_info + xgPsrFlush PSR1 frontbuffer hook, GSC no-MEI proxy message demoted to info)";
 SYSCTL_STRING(_debug, OID_AUTO, xegfx_build, CTLFLAG_RD | CTLFLAG_LOCKED, xg_build_id, sizeof(xg_build_id), "XeGfx core build");
 
 /* §32.16: per-request queued->ready->done time, WindowServer vs the rest (i915_gem_execbuffer.c overlay) */
@@ -2291,6 +2316,7 @@ static struct sysctl_oid *const gOids[] = {
 	&sysctl__debug_xegfx_boot,
 	&sysctl__debug_xegfx_timing,
 	&sysctl__debug_xegfx_eb,
+	&sysctl__debug_xegfx_fast, &sysctl__debug_xegfx_fast_stats,
 	&sysctl__debug_xegfx_rq,
 	&sysctl__debug_xegfx_uhold,
 	&sysctl__debug_xegfx_shmem_run,

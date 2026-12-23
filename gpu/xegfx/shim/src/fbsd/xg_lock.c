@@ -803,6 +803,24 @@ sleepq_broadcast(const void *wchan, int flags, int pri, int queue)
 	xg_wake_all(xg_sq_event(wchan, queue));
 }
 
+/*
+ * Short sleep for driver polling loops that hold buffer locks. XNU may fire
+ * the timer late by about 1/8 of the interval.
+ */
+
+void	xg_pause_us(unsigned int us);
+void
+xg_pause_us(unsigned int us)
+{
+	static int chan;
+	uint64_t dt;
+
+	nanoseconds_to_absolutetime((uint64_t)us * 1000, &dt);
+	(void)assert_wait_deadline(&chan, XG_THREAD_UNINT,
+	    mach_absolute_time() + dt);
+	(void)thread_block(NULL);
+}
+
 /* ---- sleeping without a channel ---- */
 int
 pause_sbt(const char *wmesg, sbintime_t sbt, sbintime_t pr, int flags)
@@ -825,6 +843,15 @@ pause_sbt(const char *wmesg, sbintime_t sbt, sbintime_t pr, int flags)
  * 1 = thread_block(NULL) as before.  yield()/kern_yield() (explicit yields in wait loops) are unchanged.
  */
 int xg_cond_resched;
+/*
+ * gpu-audit-20261223: debug.xegfx_fast, one bit per change so each can be compared and switched off live:
+ * 1 = early GT wake (i915_gem_execbuffer.c), 2 = lock-free page lookup, 4 = non-temporal zeroing (xg_vm.c).
+ * Counters are printed by debug.xegfx_fast_stats.
+ */
+int xg_perf_fast = 7;
+unsigned long xg_fw_kicks, xg_fw_slept, xg_fw_timeouts;
+unsigned long xg_pt_leaves, xg_pt_slow;
+unsigned long xg_fl_pages, xg_fl_skipped, xg_fl_t;
 volatile unsigned long long xg_yield_n, xg_yield_skipped, xg_yield_t;
 
 void

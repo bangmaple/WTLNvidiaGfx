@@ -19,6 +19,7 @@
 #include "gt/intel_gt.h"
 #include "gt/intel_gt_buffer_pool.h"
 #include "gt/intel_gt_pm.h"
+#include "gt/intel_gt_regs.h"
 #include "gt/intel_ring.h"
 
 #include "pxp/intel_pxp.h"
@@ -41,10 +42,10 @@
  */
 enum { XG_EB_IOCTL, XG_EB_DO, XG_EB_EXT, XG_EB_SETUP, XG_EB_LOOKUP, XG_EB_PIN_ENGINE, XG_EB_VALIDATE, XG_EB_RELOC,
 	XG_EB_REQ_CREATE, XG_EB_SUBMIT, XG_EB_MOVE, XG_EB_CLFLUSH, XG_EB_REQ_ADD, XG_EB_RELEASE, XG_EB_OUTER,
-	XG_EB_LUT, XG_EB_LUT_MISS, XG_EB_UPTR, XG_EB_UPTR_SLOW, XG_EB_LOCK, XG_EB_PIN, XG_EB_RESERVE, XG_EB_N };
+	XG_EB_LUT, XG_EB_LUT_MISS, XG_EB_UPTR, XG_EB_UPTR_SLOW, XG_EB_LOCK, XG_EB_PIN, XG_EB_RESERVE, XG_EB_GTWAKE, XG_EB_N };
 static const char *const xg_eb_names[XG_EB_N] = { "ioctl", "do", "ext+fences", "setup", "lookup", "pin_engine",
 	"validate", "reloc+parse", "req_create", "submit", "move_to_gpu", "clflush", "req_add", "release", "outer",
-	"lut_lookup", "lut_miss", "userptr", "userptr>20us", "v:lock", "v:pin", "v:reserve" };
+	"lut_lookup", "lut_miss", "userptr", "userptr>20us", "v:lock", "v:pin", "v:reserve", "gt_wake" };
 static atomic64_t xg_eb_sum[XG_EB_N], xg_eb_cnt[XG_EB_N], xg_eb_max[XG_EB_N];
 static atomic64_t xg_eb_bufs, xg_eb_clflush_objs, xg_eb_clflush_bytes;
 static unsigned int xg_eb_bufs_max;
@@ -462,6 +463,7 @@ struct i915_execbuffer {
 	struct i915_gem_context *gem_context; /** caller's context */
 	intel_wakeref_t wakeref;
 	intel_wakeref_t wakeref_gt0;
+	unsigned int xg_fw; /* forcewake domains asked for early */
 
 	/** our requests to build */
 	struct i915_request *requests[MAX_ENGINE_INSTANCE + 1];
@@ -2980,6 +2982,110 @@ eb_select_legacy_ring(struct i915_execbuffer *eb)
 	return user_ring_map[user_ring_id];
 }
 
+/*
+ * Early GT wake.  The GuC doorbell sits in a FORCEWAKE_GT range, so the first
+ * submit after the GT entered RC6 waits for the whole wake-up (measured 0.6 to
+ * 1.1 ms) in guc_submit_request, under sched_engine->lock with interrupts off.
+ * Ask for the wake when the execbuffer starts, so that it runs while buffers
+ * are looked up and bound, and wait for the rest here where sleeping is fine.
+ *
+ * The request uses the FORCEWAKE_USER bit: it is a requester of its own in the
+ * same registers, so the FORCEWAKE_KERNEL state machine in intel_uncore.c does
+ * not see it.  A reset or suspend that clears it only loses the head start.
+ */
+extern int xg_perf_fast;
+extern void xg_pause_us(unsigned int us);
+static DEFINE_SPINLOCK(xg_fw_lock);
+static unsigned int xg_fw_count[FW_DOMAIN_ID_COUNT];
+static bool xg_fw_broken;
+static atomic_t xg_fw_missed = ATOMIC_INIT(0);	/* waits without an ack, in a row */
+#define XG_FW_MISS_LIMIT 8
+extern unsigned long xg_fw_kicks, xg_fw_slept, xg_fw_timeouts;
+
+static void xg_fw_kick(struct i915_execbuffer *eb)
+{
+	struct intel_gt *gt = eb->gt;
+	struct intel_uncore *uncore = gt->uncore;
+	enum forcewake_domains want = FORCEWAKE_GT;
+	unsigned long flags;
+	int id;
+
+	eb->xg_fw = 0;
+	if (!(READ_ONCE(xg_perf_fast) & 1) || gt->info.id || READ_ONCE(xg_fw_broken))
+		return;
+	if (eb->context->engine->class == RENDER_CLASS ||
+	    eb->context->engine->class == COMPUTE_CLASS)
+		want |= FORCEWAKE_RENDER;
+	want &= uncore->fw_domains;
+	/* Already awake through a normal reference: nothing to gain. */
+	if (!want || (READ_ONCE(uncore->fw_domains_active) & want) == want)
+		return;
+
+	spin_lock_irqsave(&xg_fw_lock, flags);
+	for (id = 0; id < FW_DOMAIN_ID_COUNT; id++)
+		if ((want & BIT(id)) && xg_fw_count[id]++ == 0)
+			writel(_MASKED_BIT_ENABLE(FORCEWAKE_USER),
+			       uncore->fw_domain[id]->reg_set);
+	xg_fw_kicks++;
+	spin_unlock_irqrestore(&xg_fw_lock, flags);
+	eb->xg_fw = want;
+}
+
+static void xg_fw_wait(struct i915_execbuffer *eb)
+{
+	struct intel_uncore *uncore = eb->gt->uncore;
+	unsigned int us = 0;
+	int id;
+
+	for (id = 0; id < FW_DOMAIN_ID_COUNT; id++) {
+		if (!(eb->xg_fw & BIT(id)))
+			continue;
+		while (!(readl(uncore->fw_domain[id]->reg_ack) & FORCEWAKE_USER)) {
+			if (us >= 3000) {
+				/*
+				 * The ack of a single request can get lost when it collides with a
+				 * wake request of the hardware (WaRsForcewakeAddDelayForAck, see
+				 * fw_domain_wait_ack_with_fallback).  The normal path still does its
+				 * own wait, with that fallback.  Only a row of misses means that this
+				 * bit does not work here.
+				 */
+				xg_fw_timeouts++;
+				if (atomic_inc_return(&xg_fw_missed) >= XG_FW_MISS_LIMIT && !xchg(&xg_fw_broken, true))
+					printk("xegfx: early GT wake: no ack from domain %d, %d times in a row, off until reboot\n", id, XG_FW_MISS_LIMIT);
+				return;
+			}
+			if (us < 10) {
+				udelay(1);
+				us += 1;
+			} else {
+				if (us == 10)
+					xg_fw_slept++;
+				xg_pause_us(50);
+				us += 50;
+			}
+		}
+	}
+	if (atomic_read(&xg_fw_missed))
+		atomic_set(&xg_fw_missed, 0);
+}
+
+static void xg_fw_drop(struct i915_execbuffer *eb)
+{
+	struct intel_uncore *uncore = eb->gt->uncore;
+	unsigned long flags;
+	int id;
+
+	if (!eb->xg_fw)
+		return;
+	spin_lock_irqsave(&xg_fw_lock, flags);
+	for (id = 0; id < FW_DOMAIN_ID_COUNT; id++)
+		if ((eb->xg_fw & BIT(id)) && --xg_fw_count[id] == 0)
+			writel(_MASKED_BIT_DISABLE(FORCEWAKE_USER),
+			       uncore->fw_domain[id]->reg_set);
+	spin_unlock_irqrestore(&xg_fw_lock, flags);
+	eb->xg_fw = 0;
+}
+
 static int
 eb_select_engine(struct i915_execbuffer *eb)
 {
@@ -3048,6 +3154,7 @@ eb_select_engine(struct i915_execbuffer *eb)
 
 	eb->context = ce;
 	eb->gt = ce->engine->gt;
+	xg_fw_kick(eb);
 
 	/*
 	 * Make sure engine pool stays alive even if we call intel_context_put
@@ -3072,6 +3179,7 @@ eb_put_engine(struct i915_execbuffer *eb)
 {
 	struct intel_context *child;
 
+	xg_fw_drop(eb);
 	i915_vm_put(eb->context->vm);
 	/*
 	 * This works in conjunction with eb_select_engine() to prevent
@@ -3790,6 +3898,13 @@ i915_gem_do_execbuffer(struct drm_device *dev,
 	err = eb_capture_stage(&eb);
 	if (err)
 		goto err_vma;
+
+	if (eb.xg_fw) {
+		u64 xg_w = xg_eb_t();
+
+		xg_fw_wait(&eb);
+		xg_eb_note(XG_EB_GTWAKE, xg_w);
+	}
 
 	out_fence = eb_requests_create(&eb, in_fence, out_fence_fd);
 	if (IS_ERR(out_fence)) {

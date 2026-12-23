@@ -24,6 +24,7 @@ intel_guc_fw.c                # MIT; replaced by src/i915/ (XeGfx M1: flush the 
 intel_guc_ct.c                # MIT; replaced by src/i915/ (XeGfx M1 hp-gt1-ct: GT1 CT clflush/NT descriptor access, G2H poll fallback, diag)
 linux_idr.c                   # FreeBSD BSD-2; replaced by src/lkpi/linux_idr.c (idr_preload unpins around its sleeping malloc: sched_pin is a critical section here)
 i915_gem_pages.c              # MIT; replaced by src/i915/ (XeGfx M1 hp-gt1fix2: media GT Wa_22016122933 objects map through xg_vmap_wc)
+i915_gem_shmem.c              # MIT; replaced by src/i915/ (gpu-audit-20261223: flush only new pages that are in the CPU cache)
 i915_driver.c                 # MIT; replaced by src/i915/ (HP shutdown-fast: postclose leaves freed objects to mm.free_work under xegfx.fastclose)
 intel_gt_pm.c                 # MIT; replaced by src/i915/ (HP patch 55: s2idle keeps RC6/power gating, xegfxs2idlerc6=1)
 i915_active.c                 # MIT; replaced by src/i915/i915_active.c (patch 58: active_instance allocates before tree_lock, not GFP_ATOMIC under it)

@@ -98,6 +98,7 @@ struct vt_device *main_vd = &xg_vm_vd;
 #define	XG_RUN_USER	4	/* one wired page of a process (vm_fault_quick_hold_pages, X5) */
 /* page of an XG_RUN_USER run: vm_page_unwire*() must never hand it to vm_page_free() (see xg_vm_user_unwire) */
 #define	XG_VPO_USERHOLD	0x40	/* shim-only oflags bit; the standard VPO_* bits are 0x01..0x08 */
+#define	XG_VPO_NTZERO	0x20	/* zeroed with non-temporal stores and not written since: no line of it is cached */
 
 /* one IOKit wiring of a user range; every page run made from it holds a reference, the last one unwires the range */
 struct xg_vm_hold {
@@ -445,6 +446,61 @@ xg_vm_run_new(u_long npages, int kind)
 	return (r);
 }
 
+/*
+ * Lock-free pfn -> run table.  XNU gives us no direct map, so every page_address() and pfn_to_page() has to find the
+ * page's run: two lookups per 4 KB page when an object is flushed and two more when it is freed, each one xg_vm_mtx plus
+ * a walk of the run trie.  Runs never overlap, so a plain table says the same.  The trie stays the authority: a page
+ * without an entry (above the limit, or no memory for a leaf) is looked up there as before.
+ *
+ * Only XG_RUN_PAGES runs are entered.  They go away when their last page is freed, so whoever asks about a page it owns
+ * cannot race with that.  XG_RUN_USER runs can be retired by another thread's unwire and stay behind the mutex.
+ */
+#define	XG_PT_LEAF_SHIFT	(PAGE_SHIFT + 9)
+#define	XG_PT_L1		(1ul << (36 - XG_PT_LEAF_SHIFT))	/* 64 GB */
+static uintptr_t *xg_pt[XG_PT_L1];
+extern int xg_perf_fast;
+extern unsigned long xg_pt_leaves, xg_pt_slow;
+
+/* xg_vm_mtx held; run == NULL clears */
+static void
+xg_pt_set(const struct xg_vm_run *r, struct xg_vm_run *run)
+{
+	vm_paddr_t pa = r->pa;
+	uintptr_t *leaf;
+	u_long i;
+
+	if (r->kind != XG_RUN_PAGES)
+		return;
+	for (i = 0; i < r->npages; i++, pa += PAGE_SIZE) {
+		if ((pa >> XG_PT_LEAF_SHIFT) >= XG_PT_L1)
+			return;
+		leaf = xg_pt[pa >> XG_PT_LEAF_SHIFT];
+		if (leaf == NULL) {
+			if (run == NULL)
+				continue;
+			leaf = malloc(PAGE_SIZE, M_XGVM, M_NOWAIT | M_ZERO);
+			if (leaf == NULL)
+				continue;
+			xg_pt_leaves++;
+			atomic_store_rel_ptr((volatile uintptr_t *)&xg_pt[pa >> XG_PT_LEAF_SHIFT], (uintptr_t)leaf);
+		}
+		atomic_store_rel_ptr(&leaf[(pa >> PAGE_SHIFT) & 511], (uintptr_t)run);
+	}
+}
+
+static inline struct xg_vm_run *
+xg_pt_get(vm_paddr_t pa)
+{
+	uintptr_t *leaf;
+
+	if ((xg_perf_fast & 2) == 0 || (pa >> XG_PT_LEAF_SHIFT) >= XG_PT_L1)
+		return (NULL);
+	leaf = (uintptr_t *)atomic_load_acq_ptr((volatile uintptr_t *)&xg_pt[pa >> XG_PT_LEAF_SHIFT]);
+	if (leaf == NULL)
+		return (NULL);
+	return ((struct xg_vm_run *)atomic_load_acq_ptr(&leaf[(pa >> PAGE_SHIFT) & 511]));
+}
+
 static int
 xg_vm_run_insert(struct xg_vm_run *r)
 {
@@ -457,6 +513,8 @@ xg_vm_run_insert(struct xg_vm_run *r)
 		error = EBUSY;
 	else
 		error = XG_VM_RUN_PCTRIE_INSERT(&xg_vm_runs, r);
+	if (error == 0)
+		xg_pt_set(r, r);
 	mtx_unlock(&xg_vm_mtx);
 	return (error);
 }
@@ -466,8 +524,11 @@ xg_vm_run_find(vm_paddr_t pa)
 {
 	struct xg_vm_run *r;
 
+	if ((r = xg_pt_get(pa)) != NULL)
+		return (r);
 	xg_vm_init();
 	mtx_lock(&xg_vm_mtx);
+	xg_pt_slow++;
 	r = XG_VM_RUN_PCTRIE_LOOKUP_LE(&xg_vm_runs, pa);
 	if (r != NULL && pa >= r->pa + ptoa(r->npages))
 		r = NULL;
@@ -627,6 +688,7 @@ xg_vm_run_destroy(struct xg_vm_run *r)
 	if (r->kind == XG_RUN_PAGES && (k = xg_vm_kmap_take((vm_offset_t)r->kva, XG_KM_PAGES)) != NULL)
 		free(k, M_XGVM);
 	mtx_lock(&xg_vm_mtx);
+	xg_pt_set(r, NULL);
 	XG_VM_RUN_PCTRIE_REMOVE(&xg_vm_runs, r->pa);
 	mtx_unlock(&xg_vm_mtx);
 	if (r->kind == XG_RUN_USER) {
@@ -686,6 +748,7 @@ xg_vm_run_publish(struct xg_vm_run *r, vm_memattr_t ma)
 	}
 	if (pk != NULL && xg_vm_kmap_insert(pk) != 0) {
 		mtx_lock(&xg_vm_mtx);
+		xg_pt_set(r, NULL);
 		XG_VM_RUN_PCTRIE_REMOVE(&xg_vm_runs, r->pa);
 		mtx_unlock(&xg_vm_mtx);
 		free(pk, M_XGVM);
@@ -804,6 +867,34 @@ xg_vm_pool_put(struct xg_vm_run *r)
 }
 
 /* pooled runs holding at least want pages if the pool has them (the last one may go past want), linked by next */
+/*
+ * A cached memset of a page the GPU reads uncached is paid for twice: the zeroes are written into the cache and then
+ * clflushed out of it line by line.  Non-temporal stores put them in memory directly (and evict a cached line).
+ */
+static void
+xg_vm_zero_nt(void *p, size_t len)
+{
+	char *c = p, *e = c + len;
+
+	for (; c < e; c += 64)
+		__asm__ __volatile__(
+		    "movnti %1, (%0)\n\tmovnti %1, 8(%0)\n\tmovnti %1, 16(%0)\n\tmovnti %1, 24(%0)\n\t"
+		    "movnti %1, 32(%0)\n\tmovnti %1, 40(%0)\n\tmovnti %1, 48(%0)\n\tmovnti %1, 56(%0)"
+		    : : "r" (c), "r" (0ul) : "memory");
+	__asm__ __volatile__("sfence" : : : "memory");
+}
+
+/* take the mark: true if the page needs no flush.  Also called by CPU writers, to drop it. */
+int	xg_vm_page_take_ntzero(vm_page_t m);
+int
+xg_vm_page_take_ntzero(vm_page_t m)
+{
+	if ((m->oflags & XG_VPO_NTZERO) == 0)
+		return (0);
+	m->oflags &= ~XG_VPO_NTZERO;
+	return (1);
+}
+
 static struct xg_vm_run *
 xg_vm_pool_take(u_long want, u_long *got)
 {
@@ -1198,6 +1289,7 @@ xg_vm_swap_in(vm_page_t m, vm_object_t object)
 	memcpy(PHYS_TO_DMAP(VM_PAGE_TO_PHYS(m)), sw->kva + ptoa(i), PAGE_SIZE);	/* may fault the store in */
 	sw->bits[i / 64] &= ~(1ull << (i % 64));
 	m->flags &= ~PG_ZERO;
+	m->oflags &= ~XG_VPO_NTZERO;
 	m->valid = VM_PAGE_BITS_ALL;	/* xg_vm_grab_valid / vm_page_grab_iter zero only pages not valid */
 	m->dirty = VM_PAGE_BITS_ALL;
 	atomic_add_long(&xg_shrink_st_restored, 1);
@@ -1610,7 +1702,7 @@ xg_vm_alloc_shmem(vm_object_t object, vm_pindex_t pindex, int req, struct pctrie
 	struct xg_vm_run *r = NULL, *s, *n;
 	u_long max = (u_long)MAX(xg_vm_shmem_run, 0), hole, i, used, pieces = 0, got;
 	unsigned long long t0, t1, iokit;
-	bool pooled = false;
+	bool pooled = false, nt;
 	vm_page_t m;
 
 	if (max < 2 || (object->flags & OBJ_SWAP) == 0 || object->memattr != VM_MEMATTR_DEFAULT ||
@@ -1669,8 +1761,13 @@ xg_vm_alloc_shmem(vm_object_t object, vm_pindex_t pindex, int req, struct pctrie
 		atomic_add_64(&xg_sp_zc_t, mach_absolute_time() - t0);
 	}
 	t0 = mach_absolute_time();
-	for (s = r; s != NULL && (xg_vm_shmem_memset || pooled); s = s->next)
-		memset(s->kva, 0, ptoa(s->npages));
+	nt = pooled && (xg_perf_fast & 4) != 0;
+	for (s = r; s != NULL && (xg_vm_shmem_memset || pooled); s = s->next) {
+		if (nt)
+			xg_vm_zero_nt(s->kva, ptoa(s->npages));
+		else
+			memset(s->kva, 0, ptoa(s->npages));
+	}
 	t1 = mach_absolute_time();
 	atomic_add_64(pooled ? &xg_sp_pool_zero_t : &xg_sp_zero_t, t1 - t0);
 	for (used = 0, s = r, i = 0; used < hole; used++) {
@@ -1680,6 +1777,8 @@ xg_vm_alloc_shmem(vm_object_t object, vm_pindex_t pindex, int req, struct pctrie
 		}
 		m = &s->pages[i++];
 		m->flags |= PG_ZERO;
+		if (nt)
+			m->oflags |= XG_VPO_NTZERO;	/* xg_vm_swap_in() drops it when it restores the page */
 		if (used > 0)
 			m->valid = VM_PAGE_BITS_ALL;
 		m->busy_lock = used == 0 ? VPB_CURTHREAD_EXCLUSIVE : VPB_UNBUSIED;

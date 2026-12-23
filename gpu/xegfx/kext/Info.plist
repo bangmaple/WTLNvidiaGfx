@@ -13,9 +13,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.0.59</string>
+	<string>0.0.61</string>
 	<key>CFBundleVersion</key>
-	<string>0.0.59</string>
+	<string>0.0.61</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>XeGfxResident</key>

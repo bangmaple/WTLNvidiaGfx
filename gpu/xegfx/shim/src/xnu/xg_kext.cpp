@@ -2268,7 +2268,7 @@ xegfx_psr_info_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 }
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_psr_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
     xegfx_psr_info_sysctl, "A", "PSR state and live PSR_STATUS (read-only)");
-static char xg_build_id[] = "0.0.63 xegfx-next-20261223 (Linux i915 fixes; debug.xegfx_slpc_fw: GuC Balancer/DCC switch, default off) on 0.0.61 gpu-audit-20261223 (debug.xegfx_fast: early GT wake, lock-free page lookup, non-temporal zeroing) on 0.0.59; core19c gpu-display-power-20261220 (core19b 383a1df0 + 70: debug.xegfx_dc (DC_STATE_EN/DMC counters/power wells), debug.xegfx_psr_info + xgPsrFlush PSR1 frontbuffer hook, GSC no-MEI proxy message demoted to info)";
+static char xg_build_id[] = "0.0.64 xegfx-next2-20261223 (RCU grace periods wait with interrupts on) on 0.0.63 xegfx-next-20261223 (Linux i915 fixes; debug.xegfx_slpc_fw: GuC Balancer/DCC switch, default off) on 0.0.61 gpu-audit-20261223 (debug.xegfx_fast: early GT wake, lock-free page lookup, non-temporal zeroing) on 0.0.59; core19c gpu-display-power-20261220 (core19b 383a1df0 + 70: debug.xegfx_dc (DC_STATE_EN/DMC counters/power wells), debug.xegfx_psr_info + xgPsrFlush PSR1 frontbuffer hook, GSC no-MEI proxy message demoted to info)";
 SYSCTL_STRING(_debug, OID_AUTO, xegfx_build, CTLFLAG_RD | CTLFLAG_LOCKED, xg_build_id, sizeof(xg_build_id), "XeGfx core build");
 
 /* §32.16: per-request queued->ready->done time, WindowServer vs the rest (i915_gem_execbuffer.c overlay) */

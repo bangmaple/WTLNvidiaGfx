@@ -366,8 +366,8 @@ rtp_to_pri(struct rtprio *rtp, struct thread *td)
 /* ---- CPU binding ---- */
 /*
  * Kexts have no public CPU binding. sched_pin is a critical section, so a pinned thread neither migrates nor gets
- * preempted (LinuxKPI's RCU readers pin; they never sleep). sched_bind only records the CPU: linux_synchronize_rcu
- * binds just to avoid spinning on a preempted reader, and readers here cannot be preempted.
+ * preempted (LinuxKPI's RCU readers pin; they never sleep). sched_bind only records the CPU. The LinuxKPI overlay
+ * waits for CK readers without attempting to migrate to their CPU.
  */
 void
 xg_sched_pin(void)

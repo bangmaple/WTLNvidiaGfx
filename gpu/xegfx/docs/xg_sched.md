@@ -30,9 +30,9 @@ FreeBSD's `sched_pin()` is an inline that only counts `td_pinned`, so on XNU a p
 
 ## RCU (ck_epoch)
 
-LinuxKPI's `linux_rcu.c` is used unchanged on top of Concurrency Kit epochs. `ck_epoch_begin`/`ck_epoch_end` are inlines in `ck_epoch.h`, so the out-of-line part (`ck_epoch_init`, `ck_epoch_register`, `_ck_epoch_addref`, `_ck_epoch_delref`, `ck_epoch_synchronize_wait`) follows CK's `ck_epoch.c` (BSD-2-Clause, Samy Al Bahra) closely. On x86 (TSO) the acquire fence in `_ck_epoch_addref` is dropped, as CK does with `CK_MD_TSO`.
+LinuxKPI's `linux_rcu.c` (overlay in `gpu/xkpi/src/lkpi/`) runs on top of Concurrency Kit epochs. `ck_epoch_begin`/`ck_epoch_end` are inlines in `ck_epoch.h`, so the out-of-line part (`ck_epoch_init`, `ck_epoch_register`, `_ck_epoch_addref`, `_ck_epoch_delref`, `ck_epoch_synchronize_wait`) follows CK's `ck_epoch.c` (BSD-2-Clause, Samy Al Bahra) closely. On x86 (TSO) the acquire fence in `_ck_epoch_addref` is dropped, as CK does with `CK_MD_TSO`.
 
-`linux_synchronize_rcu_cb` either binds to the CPU of a reader that blocks the grace period (`sched_bind`, above) or, on that CPU, lowers its priority and calls `mi_switch(SW_VOL | SWT_RELINQUISH)`. Since `sched_prio` does not lower the XNU priority, `mi_switch` must really let the reader run (see below).
+The overlay waits with `ck_epoch_synchronize_wait(..., NULL, NULL)` and holds no lock: FreeBSD's callback moves the writer to the reader's CPU, which `sched_bind` cannot do here, so the stock code only spun with the global thread lock held and interrupts masked. Readers are critical sections (`sched_pin`), so they cannot be preempted or sleep and the wait is bounded by their length.
 
 ## Group task queues
 

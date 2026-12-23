@@ -6,6 +6,7 @@ drm_hdcp_helper.c             # GPL-2.0; display HDCP, i915 display stays off
 drm_writeback.c               # GPL-2.0; writeback connectors, unused by i915
 drm_panel_backlight_quirks.c  # GPL-2.0; panel quirks for the display code
 intel_uncore_trace.c          # GPL-2.0; tracepoints, no-ops here
+linux_rcu.c                   # FreeBSD BSD-2; replaced by src/lkpi/linux_rcu.c (wait outside the thread spin lock)
 linux_schedule.c              # FreeBSD BSD-2; replaced by src/lkpi/linux_schedule.c (woken_wake_function lost wakeup, found by VedCloud)
 intel_breadcrumbs.c           # MIT; replaced by src/i915/intel_breadcrumbs.c (signal_irq_work takes the next signaler before the last context put)
 i915_gem_stolen.c             # MIT; replaced by src/i915/i915_gem_stolen.c (stolen allocator starts after the firmware console image)

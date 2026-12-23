@@ -14,7 +14,7 @@ other hackintosh projects and keep their credit in the commit messages: ArrowWha
 
 | Kext | Version | sha256 of the binary | Build |
 |---|---|---|---|
-| XeGfx (core) | 0.0.59 (xegfx-shrink-20261222d), running | `8d8983280d8275b4b72c1575cee0db6015b308325b3d2bf4f14f312c1381d9e3` | `tools/hp/build-xegfx-core.sh <tree>` |
+| XeGfx (core) | 0.0.61 (gpu-audit-20261223), installed and running | `901718fd57c9d3db3f481884a16a4afb52223b8b382b62b97af268c2c41ec2b5` | `tools/hp/build-xegfx-core.sh <tree>` |
 | XeGfxAccel | 0.1.31, running | `1ac507acecad0d4d7e925d34fe99050ca10e48004eeb9cd36e30541cd8bb2c9f` | `OUTROOT=out bash build/nvgfx/build_nvaccel.sh xegfxaccel` |
 | XeGfxDisplay | 0.7.13 (H11) | `41c3437b6bfde1dd...` | `KEXTROOT=$PWD/kexts/XeGfxDisplay bash tools/hp/build-xegfxdisplay.sh` |
 | XeGfxAGDC | 0.1.1 | `8740bef4162dbfecc4f96f4f2e5eb037dd6d0144768ac51fc74d0e81799b6032` | `OUTROOT=out bash build/nvgfx/build_xegfxagdc.sh` |
@@ -68,9 +68,28 @@ The userland pieces (Mesa ANV performance patches and the XeMTL binary-patch scr
    - core 0.0.58: a restored buffer stays resident until freed, one pass per pressure rise (0.0.57 under a held warning
      level restored 73 % of stored pages). sha256 `977eba393e29a2c8ef1d478e72cd574461d19fd2d0ab12a923590835ec500fa3`.
    - core 0.0.59: repeat a pass every 10 s while pressure stays, as long as the last pass stored a new buffer (with 0.0.58
-     the single pass hit a hot 128 MB buffer and nothing else was reclaimed). This is the running version; its effect
+     the single pass hit a hot 128 MB buffer and nothing else was reclaimed). Its effect
      under pressure has no written test result yet.
    - Switches: `debug.xegfx_shrink` (default 1, 0 stops new evictions), stats in `debug.xegfx_shrink_stats`.
+
+## Core 0.0.61 to 0.0.64 (2026-12-23)
+
+| Version | State | sha256 of the XeGfx binary |
+|---|---|---|
+| 0.0.61 | **installed and running** | `901718fd57c9d3db3f481884a16a4afb52223b8b382b62b97af268c2c41ec2b5` |
+| 0.0.63 | built and staged, never loaded; superseded by 0.0.64 | `f078af9ea58f720d55d657745740fe2f5d77c27635c519e673e1fb1d7ce7d890` |
+| 0.0.64 | built and staged, **never loaded**; its RCU change is still being audited | `5048680309d0ede2f696a11b8fde30d2697bd18532882f64d12a00728f7f318b` |
+
+- 0.0.61: three CPU-time changes in the submit path, bits of `debug.xegfx_fast` (default 7): 1 = early GT wake with
+  interrupts on, 2 = lock-free page lookup, 4 = no zero-then-flush for reused pages. A user-space test showed that an
+  earlier wake shortens submit; no gain of the kext change itself has a written measurement. 0.0.60 was never installed.
+- 0.0.63: eight Linux i915 fixes (execbuffer, shmem page leak, busy query and VMA lifetime under RCU, waitboost count,
+  GuC deregister) and the Balancer/DCC switch `debug.xegfx_slpc_fw` (default 0; state in `debug.xegfx_slpc_state`).
+  Found by reading source; none is tied to a crash seen on this machine.
+- 0.0.64: 0.0.63 plus `linux_rcu.c`, which waits for a grace period without holding the thread lock with interrupts
+  masked. The disassembly shows the old lock; that it ever caused a panic or stutter here is not proven.
+
+The binaries were built from local trees whose `gpu/` sources match these commits; they were not rebuilt from a clone.
 
 ## Boot-args used on this machine (OCXE profile)
 

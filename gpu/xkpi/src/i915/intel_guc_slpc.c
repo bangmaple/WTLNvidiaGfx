@@ -358,7 +358,13 @@ static u32 slpc_decode_max_freq(struct intel_guc_slpc *slpc)
 				  GT_FREQUENCY_MULTIPLIER, GEN9_FREQ_SCALER);
 }
 
-static void slpc_shared_data_reset(struct slpc_shared_data *data)
+/*
+ * features2-20261223: 0 = Balancer and DCC forced off (0.0.61 behaviour), 1 = left to the GuC, as Linux does on Xe_LPG and
+ * newer since 4f7fad42aa1a.  Render GT only (Linux: the media GT too).  Set through debug.xegfx_slpc_fw; read again at every SLPC start.
+ */
+int xg_slpc_fw;
+
+static void slpc_shared_data_reset(struct slpc_shared_data *data, bool fw_strategies)
 {
 	memset(data, 0, sizeof(struct slpc_shared_data));
 
@@ -367,6 +373,9 @@ static void slpc_shared_data_reset(struct slpc_shared_data *data)
 	/* Enable only GTPERF task, disable others */
 	slpc_mem_set_enabled(data, SLPC_PARAM_TASK_ENABLE_GTPERF,
 			     SLPC_PARAM_TASK_DISABLE_GTPERF);
+
+	if (fw_strategies)
+		return;
 
 	slpc_mem_set_disabled(data, SLPC_PARAM_TASK_ENABLE_BALANCER,
 			      SLPC_PARAM_TASK_DISABLE_BALANCER);
@@ -687,7 +696,7 @@ int intel_guc_slpc_enable(struct intel_guc_slpc *slpc)
 
 	GEM_BUG_ON(!slpc->vma);
 
-	slpc_shared_data_reset(slpc->vaddr);
+	slpc_shared_data_reset(slpc->vaddr, READ_ONCE(xg_slpc_fw) && slpc_to_gt(slpc)->type != GT_MEDIA);
 	if (slpc_to_gt(slpc)->type == GT_MEDIA) {
 		/* XeGfx M1: ensure GT1 non-snooped UC reads see the reset shared data */
 		drm_clflush_virt_range(slpc->vaddr, slpc->vma->size);
@@ -737,6 +746,51 @@ int intel_guc_slpc_enable(struct intel_guc_slpc *slpc)
 	return 0;
 }
 
+/* back to the GuC's own default for a parameter (same request as xe's pc_action_unset_param) */
+static int slpc_unset_param(struct intel_guc_slpc *slpc, u8 id)
+{
+	u32 request[] = {
+		GUC_ACTION_HOST2GUC_PC_SLPC_REQUEST,
+		SLPC_EVENT(SLPC_EVENT_PARAMETER_UNSET, 1),
+		id,
+	};
+	int ret = intel_guc_send(slpc_to_guc(slpc), request, ARRAY_SIZE(request));
+
+	return ret > 0 ? -EPROTO : ret;
+}
+
+/* set: -1 = only read, 0 = force both off, 1 = GuC default.  *status gets the GuC's task state word. */
+int xg_slpc_strategies(struct intel_guc_slpc *slpc, int set, u32 *status)
+{
+	static const u8 id[] = {	/* enable, disable */
+		SLPC_PARAM_TASK_ENABLE_BALANCER, SLPC_PARAM_TASK_DISABLE_BALANCER,
+		SLPC_PARAM_TASK_ENABLE_DCC, SLPC_PARAM_TASK_DISABLE_DCC,
+	};
+	intel_wakeref_t wakeref;
+	int i, ret = 0;
+
+	/* before Xe_LPG the GuC does not limit them to a power limited package: they stay off, as in Linux */
+	if (!slpc->vma || GRAPHICS_VER_FULL(slpc_to_i915(slpc)) < IP_VER(12, 70))
+		return -ENODEV;
+	mutex_lock(&slpc->lock);
+	/* first, so that a GuC restarted meanwhile (reset, wake), or one that refuses the change, starts with it */
+	if (set >= 0)
+		WRITE_ONCE(xg_slpc_fw, set);
+	with_intel_runtime_pm(&slpc_to_i915(slpc)->runtime_pm, wakeref) {
+		/* only now: runtime suspend turns the GuC's channel off */
+		if (!intel_guc_is_ready(slpc_to_guc(slpc)))
+			ret = -ENODEV;
+		for (i = 0; set >= 0 && !ret && i < (int)ARRAY_SIZE(id); i++)
+			ret = set ? slpc_unset_param(slpc, id[i]) : slpc_set_param(slpc, id[i], i & 1);
+		if (!ret)
+			ret = slpc_query_task_state(slpc);
+		if (!ret)
+			*status = ((struct slpc_shared_data *)slpc->vaddr)->task_state_data.status;
+	}
+	mutex_unlock(&slpc->lock);
+	return ret;
+}
+
 int intel_guc_slpc_set_boost_freq(struct intel_guc_slpc *slpc, u32 val)
 {
 	int ret = 0;
@@ -773,7 +827,8 @@ void intel_guc_slpc_dec_waiters(struct intel_guc_slpc *slpc)
 	 * set_param fails.
 	 */
 	mutex_lock(&slpc->lock);
-	if (atomic_dec_and_test(&slpc->num_waiters))
+	if (atomic_dec_and_test(&slpc->num_waiters) &&
+	    slpc->min_freq_softlimit != slpc->boost_freq)	/* equal: the GuC has it already */
 		slpc_force_min_freq(slpc, slpc->min_freq_softlimit);
 	mutex_unlock(&slpc->lock);
 }

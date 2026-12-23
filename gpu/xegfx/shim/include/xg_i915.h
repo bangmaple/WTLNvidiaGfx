@@ -63,6 +63,7 @@ int xg_i915_gt_text(char *out, int max);
 int xg_i915_dc_text(char *out, int max);
 int xg_i915_gt_act_mhz(void);
 int xg_i915_gt_min_mhz(int set_mhz);
+int xg_i915_slpc_fw(int set, unsigned int *status, int *waiters);
 int xg_i915_gt_max_mhz(void);
 void *xg_i915_flip_snapshot(void);
 int xg_i915_flip_snap_wait(void *snap, unsigned int timeout_ms, unsigned int *fences);

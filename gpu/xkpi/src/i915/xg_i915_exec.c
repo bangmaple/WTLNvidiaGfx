@@ -305,6 +305,20 @@ xg_i915_gt_min_mhz(int set_mhz)
 	return ((int)intel_rps_get_min_frequency(rps));
 }
 
+/* features2-20261223: GuC Balancer/DCC of the render GT; set -1 reads only */
+int xg_slpc_strategies(struct intel_guc_slpc *slpc, int set, u32 *status);
+int
+xg_i915_slpc_fw(int set, unsigned int *status, int *waiters)
+{
+	struct pci_dev *pdev = NULL;
+	struct drm_i915_private *i915 = xg_i915_find(&pdev);
+
+	if (!i915 || !intel_uc_uses_guc_slpc(&to_gt(i915)->uc))
+		return (-ENODEV);
+	*waiters = atomic_read(&to_gt(i915)->uc.guc.slpc.num_waiters);	/* never negative since 0.0.63 */
+	return (xg_slpc_strategies(&to_gt(i915)->uc.guc.slpc, set, status));
+}
+
 /* the highest clock the minimum can be set to (the max soft limit), MHz */
 int
 xg_i915_gt_max_mhz(void)

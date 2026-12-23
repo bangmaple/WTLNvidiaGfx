@@ -1960,6 +1960,52 @@ xegfx_eb_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_eb, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
     xegfx_eb_sysctl, "A", "i915 execbuffer time per stage (sum/max us; maxes restart at every read)");
 
+/* features2-20261223: who runs the GuC's Balancer and DCC power strategies, and what the GuC says about them */
+extern "C" int xg_slpc_fw;
+static int
+xegfx_slpc_fw_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	int v = xg_slpc_fw, err = sysctl_handle_int(nullptr, &v, 0, req);
+	unsigned int st = 0;
+	int waiters;
+
+	if (err || req->newptr == USER_ADDR_NULL)
+		return err;
+	if (v != 0 && v != 1)
+		return EINVAL;
+	if (!xg_pm_enter(0)) {
+		xg_pm_refused("debug.xegfx_slpc_fw");
+		return EAGAIN;
+	}
+	err = xg_i915_slpc_fw(v, &st, &waiters);
+	xg_pm_exit();
+	return err ? EIO : 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_slpc_fw, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_slpc_fw_sysctl, "I", "GuC Balancer and DCC: 0 forced off (default), 1 firmware decides (Linux on Xe_LPG+)");
+static int
+xegfx_slpc_state_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	char b[192];
+	unsigned int st = 0;
+	int err, waiters = 0;
+
+	if (!xg_pm_enter(0)) {
+		xg_pm_refused("debug.xegfx_slpc_state");
+		return EAGAIN;
+	}
+	err = xg_i915_slpc_fw(-1, &st, &waiters);
+	xg_pm_exit();
+	if (err)
+		return EIO;
+	/* bits: guc_actions_slpc_abi.h SLPC_*_ENABLED */
+	int n = snprintf(b, sizeof b, "fw %d status 0x%08x dcc %u in-dcc %u balancer %u ibc %u ia-limit %u ia-limit-active %u waiters %d",
+	    xg_slpc_fw, st, st >> 11 & 1, st >> 12 & 1, st >> 15 & 1, st >> 16 & 1, st >> 17 & 1, st >> 18 & 1, waiters);
+	return SYSCTL_OUT(req, b, n + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_slpc_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_slpc_state_sysctl, "A", "GuC power strategy state of the render GT (asks the GuC)");
+
 /* gpu-audit-20261223: switches and counters of the three hot-path changes (fbsd/xg_lock.c) */
 extern "C" int xg_perf_fast;
 extern "C" unsigned long xg_fw_kicks, xg_fw_slept, xg_fw_timeouts, xg_pt_leaves, xg_pt_slow, xg_fl_pages, xg_fl_skipped,
@@ -2222,7 +2268,7 @@ xegfx_psr_info_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 }
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_psr_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
     xegfx_psr_info_sysctl, "A", "PSR state and live PSR_STATUS (read-only)");
-static char xg_build_id[] = "0.0.61 gpu-audit-20261223 (debug.xegfx_fast: early GT wake, lock-free page lookup, non-temporal zeroing) on 0.0.59; core19c gpu-display-power-20261220 (core19b 383a1df0 + 70: debug.xegfx_dc (DC_STATE_EN/DMC counters/power wells), debug.xegfx_psr_info + xgPsrFlush PSR1 frontbuffer hook, GSC no-MEI proxy message demoted to info)";
+static char xg_build_id[] = "0.0.63 xegfx-next-20261223 (Linux i915 fixes; debug.xegfx_slpc_fw: GuC Balancer/DCC switch, default off) on 0.0.61 gpu-audit-20261223 (debug.xegfx_fast: early GT wake, lock-free page lookup, non-temporal zeroing) on 0.0.59; core19c gpu-display-power-20261220 (core19b 383a1df0 + 70: debug.xegfx_dc (DC_STATE_EN/DMC counters/power wells), debug.xegfx_psr_info + xgPsrFlush PSR1 frontbuffer hook, GSC no-MEI proxy message demoted to info)";
 SYSCTL_STRING(_debug, OID_AUTO, xegfx_build, CTLFLAG_RD | CTLFLAG_LOCKED, xg_build_id, sizeof(xg_build_id), "XeGfx core build");
 
 /* §32.16: per-request queued->ready->done time, WindowServer vs the rest (i915_gem_execbuffer.c overlay) */
@@ -2317,6 +2363,7 @@ static struct sysctl_oid *const gOids[] = {
 	&sysctl__debug_xegfx_timing,
 	&sysctl__debug_xegfx_eb,
 	&sysctl__debug_xegfx_fast, &sysctl__debug_xegfx_fast_stats,
+	&sysctl__debug_xegfx_slpc_fw, &sysctl__debug_xegfx_slpc_state,
 	&sysctl__debug_xegfx_rq,
 	&sysctl__debug_xegfx_uhold,
 	&sysctl__debug_xegfx_shmem_run,

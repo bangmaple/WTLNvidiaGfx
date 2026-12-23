@@ -1163,15 +1163,13 @@ static int eb_lookup_vmas(struct i915_execbuffer *eb)
 
 		vma = eb_lookup_vma(eb, eb->exec[i].handle);
 		xg_eb_note(XG_EB_LUT, xg_t);
-		if (IS_ERR(vma)) {
-			err = PTR_ERR(vma);
-			goto err;
-		}
+		if (IS_ERR(vma))
+			return PTR_ERR(vma);
 
 		err = eb_validate_vma(eb, &eb->exec[i], vma);
 		if (unlikely(err)) {
 			i915_vma_put(vma);
-			goto err;
+			return err;
 		}
 
 		err = eb_add_vma(eb, &current_batch, i, vma);
@@ -1185,19 +1183,8 @@ static int eb_lookup_vmas(struct i915_execbuffer *eb)
 			xg_eb_add(XG_EB_UPTR, xg_t);
 			if (xg_t > 20000)
 				xg_eb_add(XG_EB_UPTR_SLOW, xg_t);
-			if (err) {
-				if (i + 1 < eb->buffer_count) {
-					/*
-					 * Execbuffer code expects last vma entry to be NULL,
-					 * since we already initialized this entry,
-					 * set the next value to NULL or we mess up
-					 * cleanup handling.
-					 */
-					eb->vma[i + 1].vma = NULL;
-				}
-
+			if (err)
 				return err;
-			}
 
 			eb->vma[i].flags |= __EXEC_OBJECT_USERPTR_INIT;
 			eb->args->flags |= __EXEC_USERPTR_USED;
@@ -1205,10 +1192,6 @@ static int eb_lookup_vmas(struct i915_execbuffer *eb)
 	}
 
 	return 0;
-
-err:
-	eb->vma[i].vma = NULL;
-	return err;
 }
 
 static int eb_lock_vmas(struct i915_execbuffer *eb)
@@ -3212,7 +3195,6 @@ add_timeline_fence_array(struct i915_execbuffer *eb,
 	u64 __user *user_values;
 	struct eb_fence *f;
 	u64 nfences;
-	int err = 0;
 
 	nfences = timeline_fences->fence_count;
 	if (!nfences)
@@ -3249,6 +3231,7 @@ add_timeline_fence_array(struct i915_execbuffer *eb,
 		struct drm_i915_gem_exec_fence user_fence;
 		struct drm_syncobj *syncobj;
 		struct dma_fence *fence = NULL;
+		int err = 0;	/* Linux 31643dc89818: per entry, or an old error is taken for this one's */
 		u64 point;
 
 		if (__copy_from_user(&user_fence,
@@ -3785,7 +3768,8 @@ i915_gem_do_execbuffer(struct drm_device *dev,
 
 	eb.exec = exec;
 	eb.vma = (struct eb_vma *)(exec + args->buffer_count + 1);
-	eb.vma[0].vma = NULL;
+	/* Linux 4fe2bd195435: eb_release_vmas() stops at the first NULL vma; the array comes from kvmalloc */
+	memset(eb.vma, 0, (args->buffer_count + 1) * sizeof(struct eb_vma));
 	eb.batch_pool = NULL;
 
 	eb.invalid_flags = __EXEC_OBJECT_UNKNOWN_FLAGS;
